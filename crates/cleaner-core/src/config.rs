@@ -118,12 +118,14 @@ fn normalize_agent_list(list: &[String]) -> Vec<String> {
 }
 
 fn normalize_pattern_list(list: &[String]) -> Vec<String> {
-    let mut out: Vec<String> = list
-        .iter()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
-    out.dedup();
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for raw in list {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+            out.push(trimmed.to_string());
+        }
+    }
     out
 }
 
@@ -264,6 +266,30 @@ pub fn remove_ignored_path(ctx: &CleanerContext, pattern: &str) -> Result<Cleane
     Ok(cfg)
 }
 
+pub fn add_ignored_agent(ctx: &CleanerContext, agent: &str) -> Result<CleanerConfig> {
+    let mut cfg = load_config(ctx);
+    let normalized = agent.trim().to_ascii_lowercase();
+    if !normalized.is_empty()
+        && !cfg
+            .ignored_agents
+            .iter()
+            .any(|a| a.trim().to_ascii_lowercase() == normalized)
+    {
+        cfg.ignored_agents.push(normalized);
+    }
+    save_config(ctx, &cfg)?;
+    Ok(load_config(ctx))
+}
+
+pub fn remove_ignored_agent(ctx: &CleanerContext, agent: &str) -> Result<CleanerConfig> {
+    let mut cfg = load_config(ctx);
+    let normalized = agent.trim().to_ascii_lowercase();
+    cfg.ignored_agents
+        .retain(|a| a.trim().to_ascii_lowercase() != normalized);
+    save_config(ctx, &cfg)?;
+    Ok(load_config(ctx))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -338,5 +364,44 @@ mod tests {
             "c:/users/alice/appdata/local/cache/data.bin",
             &win_patterns
         ));
+    }
+
+    #[test]
+    fn test_add_and_remove_ignored_agent_normalizes_and_dedups() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = CleanerContext::with_home(tmp.path().to_path_buf());
+
+        let cfg = add_ignored_agent(&ctx, "  Ollama  ").unwrap();
+        assert_eq!(cfg.ignored_agents, vec!["ollama"]);
+
+        let cfg = add_ignored_agent(&ctx, "OLLAMA").unwrap();
+        assert_eq!(cfg.ignored_agents, vec!["ollama"]);
+
+        let cfg = add_ignored_agent(&ctx, "Aider").unwrap();
+        assert_eq!(cfg.ignored_agents, vec!["aider", "ollama"]);
+
+        // Empty / whitespace input is ignored safely
+        let cfg = add_ignored_agent(&ctx, "   ").unwrap();
+        assert_eq!(cfg.ignored_agents, vec!["aider", "ollama"]);
+
+        let cfg = remove_ignored_agent(&ctx, "OLLAMA").unwrap();
+        assert_eq!(cfg.ignored_agents, vec!["aider"]);
+    }
+
+    #[test]
+    fn test_normalize_pattern_list_dedups_non_adjacent_preserving_order() {
+        let cfg = CleanerConfig {
+            ignored_paths: vec![
+                "  ~/a  ".to_string(),
+                "~/b".to_string(),
+                "~/a".to_string(),
+                "   ".to_string(),
+                "~/b".to_string(),
+            ],
+            ..CleanerConfig::default()
+        };
+        let formatted = format_config_toml(&cfg).unwrap();
+        let parsed: CleanerConfig = toml::from_str(&formatted).unwrap();
+        assert_eq!(parsed.ignored_paths, vec!["~/a", "~/b"]);
     }
 }

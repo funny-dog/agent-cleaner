@@ -1,17 +1,15 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import {
   Activity,
   ArchiveRestore,
-  CheckCircle2,
   Cpu,
   Globe,
   HardDrive,
   HeartPulse,
-  Lock,
   RefreshCw,
-  Search,
   ShieldAlert,
+  SlidersHorizontal,
   Sparkles,
   Trash2,
   Wrench,
@@ -19,29 +17,41 @@ import {
 } from 'lucide-react';
 import {
   commands,
+  type BackupEntry,
+  type CleanerConfig_Serialize,
   type DiskSpace,
-  type OverviewReport,
+  type OverviewReport_Serialize,
   type ScanItem,
+  type ScanProgress,
   type TrashManifest,
 } from '../../bindings';
 import { agentLabel, formatBytes, formatTimeAgo, isDiskLow } from '../../utils/format';
-import { DICT, readStoredLang, writeStoredLang, type Lang } from '../../utils/i18n';
+import {
+  DICT,
+  LANG_STORAGE_KEY,
+  readExplicitStoredLang,
+  readStoredLang,
+  writeStoredLang,
+  type Lang,
+} from '../../utils/i18n';
+import { CleanupTab } from './tabs/CleanupTab';
+import { DoctorTab } from './tabs/DoctorTab';
+import { McpTab } from './tabs/McpTab';
+import { SettingsTab } from './tabs/SettingsTab';
+import { TrashTab } from './tabs/TrashTab';
 
-type Tab = 'cleanup' | 'mcp' | 'doctor' | 'trash';
+type Tab = 'cleanup' | 'mcp' | 'doctor' | 'trash' | 'settings';
 
-const AGENT_COLORS = [
-  'bg-agent-clay',
-  'bg-agent-olive',
-  'bg-agent-ochre',
-  'bg-agent-sage',
-  'bg-agent-taupe',
-];
+const PRESET_HOURS = [0, 12, 24, 48, 168];
 
 export function DashboardView() {
   const [lang, setLang] = useState<Lang>(readStoredLang);
   const [tab, setTab] = useState<Tab>('cleanup');
-  const [overview, setOverview] = useState<OverviewReport | null>(null);
+  const [overview, setOverview] = useState<OverviewReport_Serialize | null>(null);
+  const [config, setConfig] = useState<CleanerConfig_Serialize | null>(null);
+  const [backups, setBackups] = useState<BackupEntry[]>([]);
   const [trashBatches, setTrashBatches] = useState<TrashManifest[]>([]);
+  const [scanProgress, setScanProgress] = useState<ScanProgress | null>(null);
   const [selectedAgent, setSelectedAgent] = useState<string>('all');
   const [recFilter, setRecFilter] = useState<'all' | 'recommended' | 'optional' | 'exempt'>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
@@ -55,26 +65,72 @@ export function DashboardView() {
   const [banner, setBanner] = useState<{ kind: 'info' | 'success' | 'error'; text: string } | null>(
     null,
   );
+  const loadingRef = useRef(true);
+  const prevConfigLangRef = useRef<Lang | null>(null);
 
   const t = DICT[lang];
+
+  const collectItemIds = (report: OverviewReport_Serialize): Set<string> => {
+    const ids = new Set<string>();
+    for (const agent of report.agents) {
+      for (const item of agent.items) {
+        ids.add(item.id);
+      }
+    }
+    return ids;
+  };
+
+  const refreshAuxiliary = async () => {
+    const [trRes, bakRes, cfgRes] = await Promise.all([
+      commands.listTrash(),
+      commands.listBackups(),
+      commands.getConfig(),
+    ]);
+    if (trRes.status === 'ok') setTrashBatches(trRes.data);
+    if (bakRes.status === 'ok') setBackups(bakRes.data);
+    if (cfgRes.status === 'ok') setConfig(cfgRes.data);
+  };
 
   const refreshAll = async (
     hours = exemptHours,
     curLang = lang,
     preserveSelection = false,
     force = false,
+    preserveProgress = false,
   ) => {
+    loadingRef.current = true;
     setLoading(true);
+    if (!preserveProgress) {
+      setScanProgress(null);
+    }
     try {
       void commands.getDiskSpace().then((r) => r.status === 'ok' && setDisk(r.data));
-      const [ovRes, trRes] = await Promise.all([
+      const [ovRes, trRes, bakRes, cfgRes] = await Promise.all([
         commands.getOverview({ exemptHours: hours, agentFilter: null, lang: curLang }, force),
         commands.listTrash(),
+        commands.listBackups(),
+        commands.getConfig(),
       ]);
+
+      if (cfgRes.status === 'ok') {
+        setConfig(cfgRes.data);
+      }
+      if (bakRes.status === 'ok') {
+        setBackups(bakRes.data);
+      }
+      if (trRes.status === 'ok') {
+        setTrashBatches(trRes.data);
+      }
 
       if (ovRes.status === 'ok') {
         setOverview(ovRes.data);
-        if (!preserveSelection) {
+        setSelectedAgent((prev) =>
+          prev === 'all' || ovRes.data.agents.some((a) => a.agent === prev) ? prev : 'all',
+        );
+        if (preserveSelection) {
+          const validIds = collectItemIds(ovRes.data);
+          setSelectedIds((prev) => new Set([...prev].filter((id) => validIds.has(id))));
+        } else {
           const recIds = new Set<string>();
           for (const agent of ovRes.data.agents) {
             for (const item of agent.items) {
@@ -88,33 +144,101 @@ export function DashboardView() {
       } else {
         setBanner({ kind: 'error', text: ovRes.error });
       }
-
-      if (trRes.status === 'ok') {
-        setTrashBatches(trRes.data);
-      }
     } finally {
+      loadingRef.current = false;
       setLoading(false);
+      setScanProgress(null);
     }
   };
 
   useEffect(() => {
-    void refreshAll(exemptHours, lang, false, false);
+    let active = true;
+    const init = async () => {
+      const [cfgRes, progRes] = await Promise.all([
+        commands.getConfig(),
+        commands.getScanProgress(),
+      ]);
+      if (!active) return;
+      const hasActiveProgress = progRes.status === 'ok' && progRes.data !== null;
+      if (hasActiveProgress) {
+        setScanProgress(progRes.data);
+      }
+      let initialHours = exemptHours;
+      let initialLang = lang;
+      if (cfgRes.status === 'ok') {
+        setConfig(cfgRes.data);
+        prevConfigLangRef.current = cfgRes.data.lang;
+        initialHours = cfgRes.data.exempt_hours;
+        setExemptHours(initialHours);
+        if (readExplicitStoredLang() === null) {
+          initialLang = cfgRes.data.lang;
+          setLang(initialLang);
+        }
+      }
+      void commands.setTrayLanguage(initialLang);
+      await refreshAll(initialHours, initialLang, false, false, hasActiveProgress);
+    };
+    void init();
+
     const timer = window.setInterval(() => setTimeTick((n) => n + 1), 60_000);
-    const unlisten = listen<OverviewReport>('cleaner://overview-updated', (e) => {
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === LANG_STORAGE_KEY && (e.newValue === 'zh' || e.newValue === 'en')) {
+        setLang(e.newValue);
+      }
+    };
+    window.addEventListener('storage', onStorage);
+
+    const unlistenOverview = listen<OverviewReport_Serialize>('cleaner://overview-updated', (e) => {
       setOverview(e.payload);
+      setScanProgress(null);
+      setSelectedAgent((prev) =>
+        prev === 'all' || e.payload.agents.some((a) => a.agent === prev) ? prev : 'all',
+      );
+      const validIds = collectItemIds(e.payload);
+      setSelectedIds((prev) => new Set([...prev].filter((id) => validIds.has(id))));
+      if (!loadingRef.current) {
+        void refreshAuxiliary();
+      }
     });
+    const unlistenProgress = listen<ScanProgress>('cleaner://scan-progress', (e) => {
+      setScanProgress(e.payload);
+    });
+    const unlistenConfig = listen<CleanerConfig_Serialize>('cleaner://config-updated', (e) => {
+      setConfig(e.payload);
+      setExemptHours(e.payload.exempt_hours);
+      if (prevConfigLangRef.current !== null && prevConfigLangRef.current !== e.payload.lang) {
+        writeStoredLang(e.payload.lang);
+        setLang(e.payload.lang);
+      }
+      prevConfigLangRef.current = e.payload.lang;
+    });
+
     return () => {
+      active = false;
       window.clearInterval(timer);
-      void unlisten.then((fn) => fn());
+      window.removeEventListener('storage', onStorage);
+      void unlistenOverview.then((fn) => fn());
+      void unlistenProgress.then((fn) => fn());
+      void unlistenConfig.then((fn) => fn());
     };
     // Mount-only: avoid rescanning when toggling display language.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  useEffect(() => {
+    if (!confirmPermanent) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setConfirmPermanent(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [confirmPermanent]);
+
   const toggleLanguage = () => {
     const next: Lang = lang === 'zh' ? 'en' : 'zh';
     writeStoredLang(next);
     setLang(next);
+    void commands.setTrayLanguage(next);
   };
 
   const rawItems = useMemo<ScanItem[]>(
@@ -140,7 +264,8 @@ export function DashboardView() {
       r === 'recommended' ? 0 : r === 'optional' ? 1 : 2;
 
     return [...filtered].sort(
-      (a, b) => rank(a.recommendation) - rank(b.recommendation) || (b.sizeBytes ?? 0) - (a.sizeBytes ?? 0),
+      (a, b) =>
+        rank(a.recommendation) - rank(b.recommendation) || (b.sizeBytes ?? 0) - (a.sizeBytes ?? 0),
     );
   }, [rawItems, selectedAgent, recFilter, searchQuery]);
 
@@ -186,7 +311,7 @@ export function DashboardView() {
         }
 
         let nextTrashCount: number | null = null;
-        if (!permanent && res.data.batchId) {
+        if (!permanent) {
           const trRes = await commands.listTrash();
           if (trRes.status === 'ok') {
             setTrashBatches(trRes.data);
@@ -197,6 +322,7 @@ export function DashboardView() {
         if (succeededIds.size > 0) {
           setOverview((prev) => {
             if (!prev) return prev;
+            let removedLocally = false;
             const nextAgents = prev.agents.map((ag) => {
               let removedBytes = 0;
               const remaining = ag.items.filter((it) => {
@@ -207,6 +333,7 @@ export function DashboardView() {
                 return true;
               });
               if (remaining.length === ag.items.length) return ag;
+              removedLocally = true;
               return {
                 ...ag,
                 items: remaining,
@@ -230,7 +357,8 @@ export function DashboardView() {
                 recommendedBytes,
                 trashBatchCount:
                   nextTrashCount ??
-                  (prev.summary.trashBatchCount + (!permanent && res.data.batchId ? 1 : 0)),
+                  prev.summary.trashBatchCount +
+                    (removedLocally && !permanent && res.data.batchId ? 1 : 0),
               },
             };
           });
@@ -241,6 +369,8 @@ export function DashboardView() {
           });
         }
 
+        void commands.getDiskSpace().then((r) => r.status === 'ok' && setDisk(r.data));
+
         setBanner({
           kind: hasErr && res.data.cleanedCount === 0 ? 'error' : hasErr ? 'info' : 'success',
           text: permanent
@@ -248,8 +378,8 @@ export function DashboardView() {
               ? `已彻底删除 ${res.data.cleanedCount} 项（释放 ${formatBytes(res.data.freedBytes)}）${hasErr ? `（${errs.length} 项失败：${errs[0]}）` : ''}`
               : `Permanently deleted ${res.data.cleanedCount} item(s) (${formatBytes(res.data.freedBytes)})${hasErr ? ` (${errs.length} failed: ${errs[0]})` : ''}`
             : lang === 'zh'
-              ? `已移入回收站 ${res.data.cleanedCount} 项（释放 ${formatBytes(res.data.freedBytes)}），回滚批次：${res.data.batchId ?? 'N/A'}`
-              : `Moved ${res.data.cleanedCount} item(s) to trash (${formatBytes(res.data.freedBytes)}), batchId: ${res.data.batchId ?? 'N/A'}`,
+              ? `已移入回收站 ${res.data.cleanedCount} 项（释放 ${formatBytes(res.data.freedBytes)}），回滚批次：${res.data.batchId ?? 'N/A'}${hasErr ? `（${errs.length} 项失败：${errs[0]}）` : ''}`
+              : `Moved ${res.data.cleanedCount} item(s) to trash (${formatBytes(res.data.freedBytes)}), batchId: ${res.data.batchId ?? 'N/A'}${hasErr ? ` (${errs.length} failed: ${errs[0]})` : ''}`,
         });
       } else {
         setBanner({ kind: 'error', text: res.error });
@@ -259,10 +389,10 @@ export function DashboardView() {
     }
   };
 
-  const handleDoctorFix = async () => {
+  const handleDoctorFix = async (issueIds: string[] | null = null) => {
     setBusy(true);
     try {
-      const res = await commands.fixDoctors();
+      const res = await commands.fixDoctors(issueIds);
       if (res.status === 'ok') {
         const reports = res.data.reports;
         const issueCount = reports.reduce((s, d) => s + d.issues.length, 0);
@@ -275,12 +405,78 @@ export function DashboardView() {
               }
             : prev,
         );
+        const bakRes = await commands.listBackups();
+        if (bakRes.status === 'ok') setBackups(bakRes.data);
         setBanner({
           kind: 'success',
           text:
             lang === 'zh'
               ? `配置修复完成：共修复 ${res.data.fixedCount} 个问题，已自动备份 ${res.data.backupPaths.length} 份原配置`
               : `Config heal complete: fixed ${res.data.fixedCount} issue(s), backed up ${res.data.backupPaths.length} file(s)`,
+        });
+      } else {
+        setBanner({ kind: 'error', text: res.error });
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRestoreBackup = async (backupId: string) => {
+    setBusy(true);
+    try {
+      const res = await commands.restoreBackup(backupId);
+      if (res.status === 'ok') {
+        setBanner({
+          kind: 'success',
+          text:
+            lang === 'zh'
+              ? `已回滚配置至 ${res.data.originalPath}`
+              : `Rolled back config to ${res.data.originalPath}`,
+        });
+        await refreshAll(exemptHours, lang, true, true);
+      } else {
+        setBanner({ kind: 'error', text: res.error });
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeleteBackup = async (backupId: string) => {
+    setBusy(true);
+    try {
+      const res = await commands.deleteBackup(backupId);
+      if (res.status === 'ok') {
+        setBackups((prev) => prev.filter((b) => b.id !== backupId));
+        setBanner({
+          kind: 'info',
+          text:
+            lang === 'zh'
+              ? `已删除配置备份 ${backupId.slice(0, 8)}`
+              : `Deleted config backup ${backupId.slice(0, 8)}`,
+        });
+      } else {
+        setBanner({ kind: 'error', text: res.error });
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handlePruneBackups = async () => {
+    setBusy(true);
+    try {
+      const res = await commands.pruneBackups(null);
+      if (res.status === 'ok') {
+        const bakRes = await commands.listBackups();
+        if (bakRes.status === 'ok') setBackups(bakRes.data);
+        setBanner({
+          kind: 'info',
+          text:
+            lang === 'zh'
+              ? `旧备份清理完成：共移除 ${res.data.prunedCount} 份（释放 ${formatBytes(res.data.freedBytes)}）`
+              : `Pruned ${res.data.prunedCount} old backup(s) (${formatBytes(res.data.freedBytes)})`,
         });
       } else {
         setBanner({ kind: 'error', text: res.error });
@@ -321,6 +517,43 @@ export function DashboardView() {
     }
   };
 
+  const handleKillAllOrphans = async () => {
+    const procs = overview?.mcp.orphanProcesses ?? [];
+    if (procs.length === 0) return;
+    setBusy(true);
+    try {
+      let killed = 0;
+      const killedPids = new Set<number>();
+      for (const proc of procs) {
+        const res = await commands.killOrphanMcp(proc.pid);
+        if (res.status === 'ok' && res.data.success) {
+          killed += 1;
+          killedPids.add(proc.pid);
+        }
+      }
+      if (killedPids.size > 0) {
+        setOverview((prev) => {
+          if (!prev) return prev;
+          const remaining = prev.mcp.orphanProcesses.filter((p) => !killedPids.has(p.pid));
+          return {
+            ...prev,
+            mcp: { ...prev.mcp, orphanProcesses: remaining },
+            summary: { ...prev.summary, orphanMcpCount: remaining.length },
+          };
+        });
+      }
+      setBanner({
+        kind: killed === procs.length ? 'success' : 'info',
+        text:
+          lang === 'zh'
+            ? `已终止 ${killed}/${procs.length} 个孤儿 MCP 进程`
+            : `Terminated ${killed}/${procs.length} orphan MCP process(es)`,
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleRestoreBatch = async (batchId: string) => {
     setBusy(true);
     try {
@@ -331,9 +564,15 @@ export function DashboardView() {
           text:
             lang === 'zh'
               ? `已从批次 ${batchId.slice(0, 8)} 还原 ${res.data.restored} 项${
-                  res.data.failed.length ? `（${res.data.failed.length} 项失败：${res.data.failed[0]}）` : ''
+                  res.data.failed.length
+                    ? `（${res.data.failed.length} 项失败：${res.data.failed[0]}）`
+                    : ''
                 }`
-              : `Restored ${res.data.restored} item(s) from ${batchId.slice(0, 8)}`,
+              : `Restored ${res.data.restored} item(s) from ${batchId.slice(0, 8)}${
+                  res.data.failed.length
+                    ? ` (${res.data.failed.length} failed: ${res.data.failed[0]})`
+                    : ''
+                }`,
         });
         if (res.data.restored > 0) {
           await refreshAll(exemptHours, lang, false, true);
@@ -368,6 +607,8 @@ export function DashboardView() {
               ? `已永久清除批次 ${batchId.slice(0, 8)}`
               : `Purged batch ${batchId.slice(0, 8)}`,
         });
+      } else {
+        setBanner({ kind: 'error', text: res.error });
       }
     } finally {
       setBusy(false);
@@ -390,14 +631,209 @@ export function DashboardView() {
               ? `已清空全部 ${res.data} 个回收站批次`
               : `Purged all ${res.data} trash batch(es)`,
         });
+      } else {
+        setBanner({ kind: 'error', text: res.error });
       }
     } finally {
       setBusy(false);
     }
   };
 
+  const handlePruneTrash = async () => {
+    setBusy(true);
+    try {
+      const res = await commands.pruneTrash(null, null);
+      if (res.status === 'ok') {
+        const trRes = await commands.listTrash();
+        if (trRes.status === 'ok') {
+          setTrashBatches(trRes.data);
+          setOverview((ov) =>
+            ov ? { ...ov, summary: { ...ov.summary, trashBatchCount: trRes.data.length } } : ov,
+          );
+        }
+        setBanner({
+          kind: 'info',
+          text:
+            lang === 'zh'
+              ? `回收站淘汰完成：共清理 ${res.data.prunedBatches} 个批次（释放 ${formatBytes(res.data.freedBytes)}）`
+              : `Pruned ${res.data.prunedBatches} trash batch(es) (${formatBytes(res.data.freedBytes)})`,
+        });
+      } else {
+        setBanner({ kind: 'error', text: res.error });
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSaveConfig = async (next: CleanerConfig_Serialize) => {
+    setBusy(true);
+    try {
+      const prevConfigLang = config?.lang ?? prevConfigLangRef.current;
+      const res = await commands.saveConfig(next);
+      if (res.status === 'ok') {
+        setConfig(res.data);
+        setExemptHours(res.data.exempt_hours);
+        const configLangChanged = prevConfigLang !== null && prevConfigLang !== res.data.lang;
+        const nextLang: Lang = configLangChanged ? res.data.lang : lang;
+        prevConfigLangRef.current = res.data.lang;
+        if (configLangChanged && res.data.lang !== lang) {
+          writeStoredLang(res.data.lang);
+          setLang(res.data.lang);
+        }
+        setBanner({
+          kind: 'success',
+          text:
+            nextLang === 'zh'
+              ? '策略配置已写入 ~/.agent-cleaner/config.toml 并重新扫描生效'
+              : 'Settings saved to ~/.agent-cleaner/config.toml and rescanned',
+        });
+        await refreshAll(res.data.exempt_hours, nextLang, false, true);
+      } else {
+        setBanner({ kind: 'error', text: res.error });
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleIgnorePath = async (pattern: string) => {
+    setBusy(true);
+    try {
+      const res = await commands.ignorePath(pattern);
+      if (res.status === 'ok') {
+        setConfig(res.data);
+        setBanner({
+          kind: 'success',
+          text:
+            lang === 'zh'
+              ? `已将路径加入白名单：${pattern}`
+              : `Added path to ignore list: ${pattern}`,
+        });
+        await refreshAll(exemptHours, lang, false, true);
+      } else {
+        setBanner({ kind: 'error', text: res.error });
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleUnignorePath = async (pattern: string) => {
+    setBusy(true);
+    try {
+      const res = await commands.unignorePath(pattern);
+      if (res.status === 'ok') {
+        setConfig(res.data);
+        setBanner({
+          kind: 'info',
+          text:
+            lang === 'zh'
+              ? `已从白名单移除路径：${pattern}`
+              : `Removed path from ignore list: ${pattern}`,
+        });
+        await refreshAll(exemptHours, lang, false, true);
+      } else {
+        setBanner({ kind: 'error', text: res.error });
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleIgnoreAgent = async (agent: string) => {
+    setBusy(true);
+    try {
+      const res = await commands.ignoreAgent(agent);
+      if (res.status === 'ok') {
+        setConfig(res.data);
+        if (selectedAgent === agent) setSelectedAgent('all');
+        setBanner({
+          kind: 'success',
+          text:
+            lang === 'zh'
+              ? `已忽略 Agent：${agentLabel(agent)}`
+              : `Ignored agent: ${agentLabel(agent)}`,
+        });
+        await refreshAll(exemptHours, lang, false, true);
+      } else {
+        setBanner({ kind: 'error', text: res.error });
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleUnignoreAgent = async (agent: string) => {
+    setBusy(true);
+    try {
+      const res = await commands.unignoreAgent(agent);
+      if (res.status === 'ok') {
+        setConfig(res.data);
+        setBanner({
+          kind: 'info',
+          text:
+            lang === 'zh'
+              ? `已恢复扫描 Agent：${agentLabel(agent)}`
+              : `Restored agent to scans: ${agentLabel(agent)}`,
+        });
+        await refreshAll(exemptHours, lang, false, true);
+      } else {
+        setBanner({ kind: 'error', text: res.error });
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleChangeExemptHours = async (hours: number) => {
+    const prevHours = exemptHours;
+    setExemptHours(hours);
+    setBusy(true);
+    try {
+      let base = config;
+      if (!base) {
+        const cfgRes = await commands.getConfig();
+        if (cfgRes.status === 'ok') base = cfgRes.data;
+      }
+      if (base) {
+        const saved = await commands.saveConfig({
+          ...base,
+          exempt_hours: hours,
+        });
+        if (saved.status === 'ok') {
+          setConfig(saved.data);
+          setBanner({
+            kind: 'info',
+            text:
+              hours === 0
+                ? lang === 'zh'
+                  ? '活跃保护已关闭（0h），并已同步写入 config.toml'
+                  : 'Active guard disabled (0h) and synced to config.toml'
+                : lang === 'zh'
+                  ? `活跃保护窗口已更新为 ${hours} 小时，并同步写入 config.toml`
+                  : `Active guard updated to ${hours}h and synced to config.toml`,
+          });
+        } else {
+          setExemptHours(base.exempt_hours ?? prevHours);
+          setBanner({ kind: 'error', text: saved.error });
+          return;
+        }
+      }
+      await refreshAll(hours, lang, false, true);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRevealPath = async (targetPath: string) => {
+    const res = await commands.revealInFileManager(targetPath);
+    if (res.status === 'error') {
+      setBanner({ kind: 'error', text: res.error });
+    }
+  };
+
   const summary = overview?.summary;
-  const totalDisk = Math.max(1, summary?.totalDiskUsageBytes ?? 1);
   const diskBreakdownAgents = useMemo(
     () =>
       (overview?.agents ?? [])
@@ -413,6 +849,12 @@ export function DashboardView() {
   const recCount = rawItems.filter((i) => i.recommendation === 'recommended').length;
   const optCount = rawItems.filter((i) => i.recommendation === 'optional').length;
   const exemptCount = rawItems.filter((i) => i.recommendation === 'exempt').length;
+  const mcpAttentionCount =
+    (overview?.mcp.orphanProcesses.length ?? 0) + (overview?.mcp.conflicts?.length ?? 0);
+  const progressPct =
+    scanProgress && scanProgress.total > 0
+      ? Math.min(100, Math.round((scanProgress.completed / scanProgress.total) * 100))
+      : 0;
 
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-canvas text-ink">
@@ -434,6 +876,7 @@ export function DashboardView() {
 
         <div className="flex flex-wrap items-center gap-2">
           <button
+            type="button"
             onClick={toggleLanguage}
             className="btn btn-ghost"
             title={lang === 'zh' ? 'Switch to English' : '切换为中文'}
@@ -449,11 +892,13 @@ export function DashboardView() {
               disabled={loading || busy}
               onChange={(e) => {
                 const h = Number(e.target.value);
-                setExemptHours(h);
-                void refreshAll(h, lang, false, true);
+                void handleChangeExemptHours(h);
               }}
               className="font-medium text-accent-strong disabled:cursor-not-allowed disabled:opacity-50"
             >
+              {!PRESET_HOURS.includes(exemptHours) && (
+                <option value={exemptHours}>{t.customHours(exemptHours)}</option>
+              )}
               <option value={0}>{t.guardOff}</option>
               <option value={12}>{t.h12}</option>
               <option value={24}>{t.h24}</option>
@@ -469,6 +914,7 @@ export function DashboardView() {
           )}
 
           <button
+            type="button"
             onClick={() => void refreshAll(exemptHours, lang, false, true)}
             disabled={loading || busy}
             className="btn btn-secondary"
@@ -486,7 +932,7 @@ export function DashboardView() {
             aria-live="polite"
             className="absolute inset-0 z-20 flex items-center justify-center bg-canvas/80 px-6 backdrop-blur-[3px]"
           >
-            <div className="panel flex w-full max-w-sm flex-col items-center px-8 py-7 text-center">
+            <div className="panel flex w-full max-w-md flex-col items-center px-8 py-7 text-center">
               <div className="relative flex h-20 w-20 items-center justify-center">
                 <div className="absolute inset-0 animate-spin rounded-full border-[3px] border-accent/15 border-t-accent" />
                 <div
@@ -500,612 +946,263 @@ export function DashboardView() {
               <p className="mt-4 font-display text-xl font-medium tracking-tight">
                 {overview ? t.rescanningTitle : t.scanningTitle}
               </p>
-              <p className="mt-1.5 text-xs leading-relaxed text-muted">
-                {t.scanningSubtitle}
-              </p>
-            </div>
-          </div>
-        )}
-
-      <div className="mx-auto grid w-full max-w-[1440px] grid-cols-2 gap-4 px-6 pt-5 lg:grid-cols-5">
-        <div className="panel p-5">
-          <div className="flex items-center justify-between text-xs font-medium text-muted">
-            <span>{t.diskSpace}</span>
-            <span className="flex h-8 w-8 items-center justify-center rounded-[10px] bg-canvas text-muted">
-              <HardDrive className="h-4 w-4" />
-            </span>
-          </div>
-          <div
-            className={`mt-3 text-[28px] font-medium tracking-[-0.03em] tabular-nums ${
-              isDiskLow(disk) ? 'text-warning' : 'text-ink'
-            }`}
-          >
-            {disk ? formatBytes(disk.availableBytes) : '--'}
-          </div>
-          <div className="mt-1 text-[11px] text-subtle">
-            {disk?.totalBytes && disk.availableBytes != null
-              ? t.diskSpaceHint(
-                  formatBytes(disk.totalBytes),
-                  Math.round((1 - disk.availableBytes / disk.totalBytes) * 100),
-                )
-              : ''}
-          </div>
-        </div>
-
-        <div className="panel p-5">
-          <div className="flex items-center justify-between text-xs font-medium text-muted">
-            <span>{t.totalDisk}</span>
-            <span className="flex h-8 w-8 items-center justify-center rounded-[10px] bg-canvas text-muted">
-              <HardDrive className="h-4 w-4" />
-            </span>
-          </div>
-          <div className="mt-3 text-[28px] font-medium tracking-[-0.03em] text-ink tabular-nums">
-            {summary ? formatBytes(summary.totalDiskUsageBytes) : '--'}
-          </div>
-          <div className="mt-1 text-[11px] text-subtle">
-            {t.ecosystemCount(overview?.agents.length ?? 0)}
-          </div>
-        </div>
-
-        <div className="panel border-accent/20 p-5">
-          <div className="flex items-center justify-between text-xs font-medium text-muted">
-            <span>{t.recClean}</span>
-            <span className="flex h-8 w-8 items-center justify-center rounded-[10px] bg-accent-soft text-accent">
-              <Sparkles className="h-4 w-4" />
-            </span>
-          </div>
-          <div className="mt-3 text-[28px] font-medium tracking-[-0.03em] text-accent-strong tabular-nums">
-            {summary ? formatBytes(summary.recommendedBytes) : '--'}
-          </div>
-          <div className="mt-1 text-[11px] text-subtle">{t.recItemsCount(recCount)}</div>
-        </div>
-
-        <div className="panel p-5">
-          <div className="flex items-center justify-between text-xs font-medium text-muted">
-            <span>{t.orphanMcp}</span>
-            <span className="flex h-8 w-8 items-center justify-center rounded-[10px] bg-canvas text-muted">
-              <Cpu className="h-4 w-4" />
-            </span>
-          </div>
-          <div
-            className={`mt-3 text-[28px] font-medium tracking-[-0.03em] tabular-nums ${
-              (summary?.orphanMcpCount ?? 0) > 0 ? 'text-warning' : 'text-success'
-            }`}
-          >
-            {summary ? summary.orphanMcpCount : '--'}
-          </div>
-          <div className="mt-1 text-[11px] text-subtle">{t.orphanMcpHint}</div>
-        </div>
-
-        <div className="panel p-5">
-          <div className="flex items-center justify-between text-xs font-medium text-muted">
-            <span>{t.issuesAndTrash}</span>
-            <span className="flex h-8 w-8 items-center justify-center rounded-[10px] bg-canvas text-muted">
-              <HeartPulse className="h-4 w-4" />
-            </span>
-          </div>
-          <div className="mt-3 text-[28px] font-medium tracking-[-0.03em] text-ink tabular-nums">
-            {summary ? `${summary.doctorIssueCount} / ${trashBatches.length}` : '--'}
-          </div>
-          <div className="mt-1 text-[11px] text-subtle">{t.trashHint}</div>
-        </div>
-      </div>
-
-      <nav className="mx-auto flex w-full max-w-[1440px] items-center gap-1 px-6 pt-4">
-        {[
-          { id: 'cleanup' as const, label: t.tabCleanup(rawItems.length), icon: Trash2 },
-          {
-            id: 'mcp' as const,
-            label: t.tabMcp(overview?.mcp.orphanProcesses.length ?? 0),
-            icon: Activity,
-          },
-          {
-            id: 'doctor' as const,
-            label: t.tabDoctor(summary?.doctorIssueCount ?? 0),
-            icon: Wrench,
-          },
-          {
-            id: 'trash' as const,
-            label: t.tabTrash(trashBatches.length),
-            icon: ArchiveRestore,
-          },
-        ].map(({ id, label, icon: Icon }) => (
-          <button
-            key={id}
-            type="button"
-            aria-pressed={tab === id}
-            onClick={() => setTab(id)}
-            className={`flex items-center gap-2 rounded-[10px] px-4 py-2 text-[13px] font-medium transition-all duration-150 ${
-              tab === id
-                ? 'bg-surface text-ink shadow-sm ring-1 ring-line'
-                : 'text-muted hover:bg-line-soft/70 hover:text-ink'
-            }`}
-          >
-            <Icon className={`h-3.5 w-3.5 ${tab === id ? 'text-accent' : ''}`} />
-            <span>{label}</span>
-          </button>
-        ))}
-      </nav>
-
-      {banner && (
-        <div
-          role="alert"
-          aria-live="polite"
-          className={`mx-auto mt-3 flex w-[calc(100%_-_3rem)] max-w-[1392px] items-center justify-between rounded-xl border px-4 py-2.5 text-xs ${
-            banner.kind === 'error'
-              ? 'border-danger/25 bg-danger-soft text-danger'
-              : banner.kind === 'success'
-                ? 'border-success/25 bg-success-soft text-success'
-                : 'border-accent/25 bg-accent-soft text-accent-strong'
-          }`}
-        >
-          <span>{banner.text}</span>
-          <button
-            type="button"
-            onClick={() => setBanner(null)}
-            aria-label="Close"
-            className="icon-btn -mr-1 h-7 w-7"
-          >
-            <X className="h-3.5 w-3.5" />
-          </button>
-        </div>
-      )}
-
-      {/* Main Content */}
-      <main className="mx-auto min-h-0 w-full max-w-[1440px] flex-1 overflow-y-auto px-6 py-5">
-        {tab === 'cleanup' && (
-          <div className="space-y-4">
-            {overview && overview.agents.length > 0 && (
-              <div className="panel p-5">
-                <div className="mb-3 flex items-center justify-between text-xs">
-                  <span className="font-medium text-body">{t.breakdownTitle}</span>
-                  <span className="text-muted tabular-nums">
-                    {t.totalLabel(formatBytes(summary?.totalDiskUsageBytes))}
-                  </span>
-                </div>
-                <div className="flex h-2.5 w-full overflow-hidden rounded-full bg-line-soft">
-                  {diskBreakdownAgents.map((a, idx) => {
-                    const pct = Math.max(
-                      1.5,
-                      ((a.diskUsageBytes ?? 0) / totalDisk) * 100,
-                    );
-                    return (
-                      <button
-                        key={a.agent}
-                        type="button"
-                        onClick={() =>
-                          setSelectedAgent((prev) => (prev === a.agent ? 'all' : a.agent))
-                        }
-                        title={`${agentLabel(a.agent)}: ${formatBytes(a.diskUsageBytes)}`}
-                        className={`${AGENT_COLORS[idx % AGENT_COLORS.length]} h-full cursor-pointer transition-opacity duration-200 hover:opacity-80 ${
-                          selectedAgent !== 'all' && selectedAgent !== a.agent ? 'opacity-25' : ''
-                        }`}
-                        style={{ width: `${pct}%` }}
-                      />
-                    );
-                  })}
-                </div>
-                <div className="mt-3 flex flex-wrap gap-2 text-[11px] text-muted">
-                  {diskBreakdownAgents.slice(0, 7).map((a, idx) => (
-                    <button
-                      key={a.agent}
-                      type="button"
-                      onClick={() =>
-                        setSelectedAgent((prev) => (prev === a.agent ? 'all' : a.agent))
-                      }
-                      className={`flex cursor-pointer items-center gap-1.5 rounded-lg px-2 py-1 transition-colors ${
-                        selectedAgent === a.agent
-                          ? 'bg-accent-soft text-accent-strong'
-                          : 'hover:bg-line-soft hover:text-ink'
-                      }`}
-                    >
-                      <span
-                        className={`h-2 w-2 rounded-full ${AGENT_COLORS[idx % AGENT_COLORS.length]}`}
-                      />
-                      <span>{agentLabel(a.agent)}</span>
-                      <span className="text-subtle tabular-nums">
-                        {formatBytes(a.diskUsageBytes)}
-                      </span>
-                    </button>
-                  ))}
-                </div>
-              </div>
-            )}
-
-            <div className="panel flex flex-wrap items-center justify-between gap-3 p-3">
-              <div className="flex flex-wrap items-center gap-2">
-                <div className="flex rounded-[10px] border border-line bg-canvas p-1">
-                  {(
-                    [
-                      ['all', t.filterAll(rawItems.length)],
-                      ['recommended', t.filterRec(recCount)],
-                      ['optional', t.filterOpt(optCount)],
-                      ['exempt', t.filterExempt(exemptCount)],
-                    ] as const
-                  ).map(([k, label]) => (
-                    <button
-                      key={k}
-                      type="button"
-                      aria-pressed={recFilter === k}
-                      onClick={() => setRecFilter(k)}
-                      className={`rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
-                        recFilter === k
-                          ? 'bg-surface text-ink shadow-sm ring-1 ring-line'
-                          : 'text-muted hover:text-ink'
-                      }`}
-                    >
-                      {label}
-                    </button>
-                  ))}
-                </div>
-
-                <label className="field w-56">
-                  <Search className="h-3.5 w-3.5 shrink-0 text-subtle" />
-                  <input
-                    type="text"
-                    value={searchQuery}
-                    onChange={(e) => setSearchQuery(e.target.value)}
-                    placeholder={t.searchPlaceholder}
-                    aria-label={t.searchPlaceholder}
-                    className="w-full bg-transparent"
-                  />
-                </label>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() =>
-                    setSelectedIds(
-                      new Set(
-                        rawItems
-                          .filter((i) => i.recommendation === 'recommended')
-                          .map((i) => i.id),
-                      ),
-                    )
-                  }
-                  className="btn btn-ghost"
-                >
-                  {t.selectRec}
-                </button>
-                <button
-                  type="button"
-                  onClick={() =>
-                    setSelectedIds((prev) => {
-                      const next = new Set(prev);
-                      for (const it of allItems) next.add(it.id);
-                      return next;
-                    })
-                  }
-                  className="btn btn-ghost"
-                >
-                  {t.selectVisible}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setSelectedIds(new Set())}
-                  className="btn btn-ghost"
-                >
-                  {t.clearSel}
-                </button>
-                <span className="mx-1 h-5 w-px bg-line" aria-hidden="true" />
-                <button
-                  type="button"
-                  onClick={() => void handleClean(false)}
-                  disabled={busy || selectedIds.size === 0}
-                  className="btn btn-secondary"
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                  <span className="tabular-nums">
-                    {t.moveToTrash(selectedIds.size, formatBytes(selectedBytes))}
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setConfirmPermanent(true)}
-                  disabled={busy || selectedIds.size === 0}
-                  className="btn btn-primary"
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                  <span>{t.deletePermanently}</span>
-                </button>
-              </div>
-            </div>
-
-            {(overview || !loading) && (
-              <div className="panel overflow-hidden">
-                <div className="overflow-x-auto">
-                  <table className="w-full min-w-[760px] text-left text-xs">
-                    <thead className="border-b border-line bg-canvas/70 text-muted">
-                      <tr>
-                        <th className="w-12 px-4 py-3 font-medium">{t.colSelect}</th>
-                        <th className="px-3 py-3 font-medium">{t.colAgent}</th>
-                        <th className="px-3 py-3 font-medium">{t.colDesc}</th>
-                        <th className="px-3 py-3 font-medium">{t.colLevel}</th>
-                        <th className="px-4 py-3 text-right font-medium">{t.colSize}</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-line-soft">
-                      {allItems.map((item) => {
-                        const isExempt = item.recommendation === 'exempt';
-                        const checked = selectedIds.has(item.id);
-                        return (
-                          <tr
-                            key={item.id}
-                            onClick={() => toggleItem(item.id)}
-                            className={`cursor-pointer transition-colors duration-150 hover:bg-canvas/60 ${
-                              checked ? 'bg-accent-soft/45' : ''
-                            } ${isExempt && !checked ? 'opacity-60' : ''}`}
-                          >
-                            <td className="px-4 py-3.5" onClick={(e) => e.stopPropagation()}>
-                              <input
-                                type="checkbox"
-                                checked={checked}
-                                aria-label={item.description}
-                                onChange={() => toggleItem(item.id)}
-                                className="checkbox"
-                              />
-                            </td>
-                            <td className="px-3 py-3.5 font-medium whitespace-nowrap text-body">
-                              {agentLabel(item.agent)}
-                            </td>
-                            <td className="max-w-lg px-3 py-3.5">
-                              <div className="font-medium text-ink">{item.description}</div>
-                              <div className="mt-1 text-[11px] leading-relaxed text-muted">
-                                {item.recommendationReason}
-                              </div>
-                              <div className="mt-1 truncate font-mono text-[11px] text-subtle">
-                                {item.path}
-                              </div>
-                            </td>
-                            <td className="px-3 py-3.5 whitespace-nowrap">
-                              {item.recommendation === 'recommended' && (
-                                <span className="badge badge-rec">{t.badgeRec}</span>
-                              )}
-                              {item.recommendation === 'optional' && (
-                                <span className="badge badge-opt">{t.badgeOpt}</span>
-                              )}
-                              {item.recommendation === 'exempt' && (
-                                <span className="badge badge-exempt">
-                                  <Lock className="h-2.5 w-2.5" />
-                                  {t.badgeExempt}
-                                </span>
-                              )}
-                            </td>
-                            <td className="px-4 py-3.5 text-right font-medium whitespace-nowrap text-body tabular-nums">
-                              {formatBytes(item.sizeBytes)}
-                            </td>
-                          </tr>
-                        );
-                      })}
-                      {!loading && allItems.length === 0 && (
-                        <tr>
-                          <td colSpan={5} className="py-14 text-center text-muted">
-                            {t.noItems}
-                          </td>
-                        </tr>
-                      )}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-            )}
-          </div>
-        )}
-
-        {tab === 'mcp' && overview && (
-          <div className="space-y-5">
-            <div className="panel p-6">
-              <h2 className="font-display text-2xl font-medium tracking-[-0.02em]">{t.mcpTitle}</h2>
-              <p className="mt-1.5 max-w-3xl text-xs leading-relaxed text-muted">{t.mcpDesc}</p>
-              <div className="mt-5 space-y-2.5">
-                {overview.mcp.orphanProcesses.map((proc) => (
+              <p className="mt-1.5 text-xs leading-relaxed text-muted">{t.scanningSubtitle}</p>
+              <div className="mt-4 w-full">
+                <div className="h-1.5 w-full overflow-hidden rounded-full bg-line-soft">
                   <div
-                    key={proc.pid}
-                    className="flex items-center justify-between rounded-xl border border-warning/25 bg-warning-soft/70 px-4 py-3 text-xs"
-                  >
-                    <div className="min-w-0 pr-4">
-                      <div className="font-semibold text-warning tabular-nums">
-                        PID {proc.pid} · {proc.matchedName ?? 'MCP Stdio Process'} (
-                        {Math.round((proc.rssKb ?? 0) / 1024)} MB)
-                      </div>
-                      <div className="mt-1 truncate font-mono text-[11px] text-muted">
-                        {proc.command}
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => void handleKillOrphan(proc.pid)}
-                      disabled={busy}
-                      className="btn btn-warning shrink-0"
-                    >
-                      {t.killSafe}
-                    </button>
-                  </div>
-                ))}
-                {overview.mcp.orphanProcesses.length === 0 && (
-                  <div className="flex items-center gap-2 rounded-xl bg-success-soft px-4 py-3 text-xs text-success">
-                    <CheckCircle2 className="h-4 w-4" />
-                    <span>{t.noOrphans}</span>
-                  </div>
-                )}
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 gap-5 md:grid-cols-2">
-              <div className="panel p-6">
-                <h3 className="font-display text-xl font-medium tracking-[-0.01em]">
-                  {t.deadLinks(overview.mcp.deadLinks.length)}
-                </h3>
-                <div className="mt-4 space-y-2.5 text-xs">
-                  {overview.mcp.deadLinks.map((d, idx) => (
-                    <div key={idx} className="rounded-xl border border-line bg-canvas/70 p-3">
-                      <span className="font-semibold text-danger">
-                        [{d.agent}] {d.name}
-                      </span>
-                      <div className="mt-1 truncate font-mono text-[11px] text-subtle">
-                        {d.command}
-                      </div>
-                    </div>
-                  ))}
-                  {overview.mcp.deadLinks.length === 0 && (
-                    <p className="text-muted">{t.noDeadLinks}</p>
-                  )}
+                    className="h-full rounded-full bg-accent transition-all duration-200"
+                    style={{ width: `${Math.max(6, progressPct)}%` }}
+                  />
                 </div>
-              </div>
-
-              <div className="panel p-6">
-                <h3 className="font-display text-xl font-medium tracking-[-0.01em]">
-                  {t.coldCaches(overview.mcp.coldCaches.length)}
-                </h3>
-                <div className="mt-4 max-h-52 space-y-2 overflow-y-auto text-xs">
-                  {overview.mcp.coldCaches.map((c) => (
-                    <div
-                      key={c.path}
-                      className="flex items-center justify-between rounded-xl border border-line bg-canvas/70 px-3 py-2.5"
-                    >
-                      <span className="truncate font-mono text-[11px] text-body">
-                        [{c.source}] {c.path.split('/').pop()} ({c.lastAccessDays}d)
-                      </span>
-                      <span className="ml-3 shrink-0 text-muted tabular-nums">
-                        {formatBytes(c.sizeBytes)}
-                      </span>
-                    </div>
-                  ))}
-                  {overview.mcp.coldCaches.length === 0 && (
-                    <p className="text-muted">{t.noColdCaches}</p>
-                  )}
-                </div>
+                <p className="mt-2 truncate font-mono text-[11px] text-subtle tabular-nums">
+                  {scanProgress
+                    ? t.progressStatus(
+                        agentLabel(scanProgress.agent),
+                        scanProgress.completed,
+                        scanProgress.total,
+                        formatBytes(scanProgress.currentBytes),
+                      )
+                    : t.progressPreparing}
+                </p>
               </div>
             </div>
           </div>
         )}
 
-        {tab === 'doctor' && overview && (
-          <div className="space-y-5">
-            <div className="panel flex flex-wrap items-center justify-between gap-4 p-5">
-              <p className="max-w-3xl text-xs leading-relaxed text-muted">{t.doctorDesc}</p>
-              <button
-                type="button"
-                onClick={() => void handleDoctorFix()}
-                disabled={busy || (summary?.doctorIssueCount ?? 0) === 0}
-                className="btn btn-primary shrink-0"
-              >
-                <Wrench className="h-3.5 w-3.5" />
-                <span>{t.doctorFixBtn}</span>
-              </button>
+        <div className="mx-auto grid w-full max-w-[1440px] grid-cols-2 gap-4 px-6 pt-5 lg:grid-cols-5">
+          <div className="panel p-5">
+            <div className="flex items-center justify-between text-xs font-medium text-muted">
+              <span>{t.diskSpace}</span>
+              <span className="flex h-8 w-8 items-center justify-center rounded-[10px] bg-canvas text-muted">
+                <HardDrive className="h-4 w-4" />
+              </span>
             </div>
+            <div
+              className={`mt-3 text-[28px] font-medium tracking-[-0.03em] tabular-nums ${
+                isDiskLow(disk) ? 'text-warning' : 'text-ink'
+              }`}
+            >
+              {disk ? formatBytes(disk.availableBytes) : '--'}
+            </div>
+            <div className="mt-1 text-[11px] text-subtle">
+              {disk?.totalBytes && disk.availableBytes != null
+                ? t.diskSpaceHint(
+                    formatBytes(disk.totalBytes),
+                    Math.round((1 - disk.availableBytes / disk.totalBytes) * 100),
+                  )
+                : ''}
+            </div>
+          </div>
 
-            <div className="grid grid-cols-1 gap-5 md:grid-cols-2">
-              {overview.doctors.map((doc) => (
-                <div
-                  key={`${doc.agent}:${doc.path}`}
-                  className="panel p-5"
-                >
-                  <div className="flex items-center justify-between gap-3">
-                    <span className="font-display text-xl font-medium tracking-[-0.01em]">
-                      {agentLabel(doc.agent)}
-                    </span>
-                    {doc.healthy ? (
-                      <span className="badge badge-rec">
-                        <CheckCircle2 className="h-3 w-3" /> {t.healthy}
-                      </span>
-                    ) : (
-                      <span className="badge badge-opt">
-                        <ShieldAlert className="h-3 w-3" /> {t.issueCount(doc.issues.length)}
-                      </span>
-                    )}
-                  </div>
-                  <div className="mt-2 truncate font-mono text-[11px] text-subtle">
-                    {doc.path}
-                  </div>
-                  {doc.issues.length > 0 && (
-                    <div className="mt-4 space-y-2">
-                      {doc.issues.map((issue) => (
-                        <div
-                          key={issue.id}
-                          className="rounded-xl border border-warning/20 bg-warning-soft/70 px-3 py-2 text-xs leading-relaxed text-warning"
-                        >
-                          {issue.message}
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              ))}
+          <div className="panel p-5">
+            <div className="flex items-center justify-between text-xs font-medium text-muted">
+              <span>{t.totalDisk}</span>
+              <span className="flex h-8 w-8 items-center justify-center rounded-[10px] bg-canvas text-muted">
+                <HardDrive className="h-4 w-4" />
+              </span>
             </div>
+            <div className="mt-3 text-[28px] font-medium tracking-[-0.03em] text-ink tabular-nums">
+              {summary ? formatBytes(summary.totalDiskUsageBytes) : '--'}
+            </div>
+            <div className="mt-1 text-[11px] text-subtle">
+              {t.ecosystemCount(overview?.agents.length ?? 0)}
+            </div>
+          </div>
+
+          <div className="panel border-accent/20 p-5">
+            <div className="flex items-center justify-between text-xs font-medium text-muted">
+              <span>{t.recClean}</span>
+              <span className="flex h-8 w-8 items-center justify-center rounded-[10px] bg-accent-soft text-accent">
+                <Sparkles className="h-4 w-4" />
+              </span>
+            </div>
+            <div className="mt-3 text-[28px] font-medium tracking-[-0.03em] text-accent-strong tabular-nums">
+              {summary ? formatBytes(summary.recommendedBytes) : '--'}
+            </div>
+            <div className="mt-1 text-[11px] text-subtle">{t.recItemsCount(recCount)}</div>
+          </div>
+
+          <div className="panel p-5">
+            <div className="flex items-center justify-between text-xs font-medium text-muted">
+              <span>{t.orphanMcp}</span>
+              <span className="flex h-8 w-8 items-center justify-center rounded-[10px] bg-canvas text-muted">
+                <Cpu className="h-4 w-4" />
+              </span>
+            </div>
+            <div
+              className={`mt-3 text-[28px] font-medium tracking-[-0.03em] tabular-nums ${
+                (summary?.orphanMcpCount ?? 0) > 0 ? 'text-warning' : 'text-success'
+              }`}
+            >
+              {summary ? summary.orphanMcpCount : '--'}
+            </div>
+            <div className="mt-1 text-[11px] text-subtle">{t.orphanMcpHint}</div>
+          </div>
+
+          <div className="panel p-5">
+            <div className="flex items-center justify-between text-xs font-medium text-muted">
+              <span>{t.issuesAndTrash}</span>
+              <span className="flex h-8 w-8 items-center justify-center rounded-[10px] bg-canvas text-muted">
+                <HeartPulse className="h-4 w-4" />
+              </span>
+            </div>
+            <div className="mt-3 text-[28px] font-medium tracking-[-0.03em] text-ink tabular-nums">
+              {summary ? `${summary.doctorIssueCount} / ${trashBatches.length}` : '--'}
+            </div>
+            <div className="mt-1 text-[11px] text-subtle">{t.trashHint}</div>
+          </div>
+        </div>
+
+        <nav className="mx-auto flex w-full max-w-[1440px] flex-wrap items-center gap-1 px-6 pt-4">
+          {[
+            { id: 'cleanup' as const, label: t.tabCleanup(rawItems.length), icon: Trash2 },
+            {
+              id: 'mcp' as const,
+              label: t.tabMcp(mcpAttentionCount),
+              icon: Activity,
+            },
+            {
+              id: 'doctor' as const,
+              label: t.tabDoctor(summary?.doctorIssueCount ?? 0),
+              icon: Wrench,
+            },
+            {
+              id: 'trash' as const,
+              label: t.tabTrash(trashBatches.length),
+              icon: ArchiveRestore,
+            },
+            {
+              id: 'settings' as const,
+              label: t.tabSettings,
+              icon: SlidersHorizontal,
+            },
+          ].map(({ id, label, icon: Icon }) => (
+            <button
+              key={id}
+              type="button"
+              aria-pressed={tab === id}
+              onClick={() => setTab(id)}
+              className={`flex items-center gap-2 rounded-[10px] px-4 py-2 text-[13px] font-medium transition-all duration-150 ${
+                tab === id
+                  ? 'bg-surface text-ink shadow-sm ring-1 ring-line'
+                  : 'text-muted hover:bg-line-soft/70 hover:text-ink'
+              }`}
+            >
+              <Icon className={`h-3.5 w-3.5 ${tab === id ? 'text-accent' : ''}`} />
+              <span>{label}</span>
+            </button>
+          ))}
+        </nav>
+
+        {banner && (
+          <div
+            role="alert"
+            aria-live="polite"
+            className={`mx-auto mt-3 flex w-[calc(100%_-_3rem)] max-w-[1392px] items-center justify-between rounded-xl border px-4 py-2.5 text-xs ${
+              banner.kind === 'error'
+                ? 'border-danger/25 bg-danger-soft text-danger'
+                : banner.kind === 'success'
+                  ? 'border-success/25 bg-success-soft text-success'
+                  : 'border-accent/25 bg-accent-soft text-accent-strong'
+            }`}
+          >
+            <span>{banner.text}</span>
+            <button
+              type="button"
+              onClick={() => setBanner(null)}
+              aria-label="Close"
+              className="icon-btn -mr-1 h-7 w-7"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
           </div>
         )}
 
-        {tab === 'trash' && (
-          <div className="space-y-5">
-            <div className="panel flex flex-wrap items-center justify-between gap-4 p-5">
-              <p className="max-w-3xl text-xs leading-relaxed text-muted">{t.trashDesc}</p>
-              <button
-                type="button"
-                onClick={() => void handlePurgeAll()}
-                disabled={busy || trashBatches.length === 0}
-                className="btn btn-danger shrink-0"
-              >
-                {t.purgeAll}
-              </button>
-            </div>
+        <main className="mx-auto min-h-0 w-full max-w-[1440px] flex-1 overflow-y-auto px-6 py-5">
+          {tab === 'cleanup' && (overview || !loading) && (
+            <CleanupTab
+              t={t}
+              loading={loading}
+              busy={busy}
+              config={config}
+              totalDiskUsageBytes={summary?.totalDiskUsageBytes ?? 0}
+              diskBreakdownAgents={diskBreakdownAgents}
+              rawItems={rawItems}
+              allItems={allItems}
+              selectedAgent={selectedAgent}
+              setSelectedAgent={setSelectedAgent}
+              recFilter={recFilter}
+              setRecFilter={setRecFilter}
+              searchQuery={searchQuery}
+              setSearchQuery={setSearchQuery}
+              selectedIds={selectedIds}
+              setSelectedIds={setSelectedIds}
+              selectedBytes={selectedBytes}
+              recCount={recCount}
+              optCount={optCount}
+              exemptCount={exemptCount}
+              toggleItem={toggleItem}
+              onMoveToTrash={() => void handleClean(false)}
+              onRequestPermanentDelete={() => setConfirmPermanent(true)}
+              onIgnorePath={(p) => void handleIgnorePath(p)}
+              onIgnoreAgent={(a) => void handleIgnoreAgent(a)}
+              onRevealPath={(p) => void handleRevealPath(p)}
+            />
+          )}
 
-            <div className="space-y-3">
-              {trashBatches.map((batch) => (
-                <div
-                  key={batch.batchId}
-                  className="panel p-5"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-3">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-mono text-sm font-semibold text-accent-strong">
-                        {batch.batchId.slice(0, 8)}
-                      </span>
-                      <span className="text-xs text-muted tabular-nums">
-                        · {formatTimeAgo(batch.timestamp, lang)} · {batch.items.length} ·{' '}
-                        {formatBytes(batch.totalBytes)}
-                      </span>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => void handleRestoreBatch(batch.batchId)}
-                        disabled={busy}
-                        className="btn btn-secondary"
-                      >
-                        <ArchiveRestore className="h-3.5 w-3.5 text-success" />
-                        <span>{t.restoreBatch}</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void handlePurgeBatch(batch.batchId)}
-                        disabled={busy}
-                        className="btn btn-danger"
-                      >
-                        {t.purgeBatch}
-                      </button>
-                    </div>
-                  </div>
-                  <div className="mt-4 max-h-28 space-y-1.5 overflow-y-auto border-t border-line-soft pt-3 font-mono text-[11px] text-subtle">
-                    {batch.items.map((it) => (
-                      <div key={it.id} className="truncate">
-                        [{it.agent}] {it.originalPath} ({formatBytes(it.sizeBytes)})
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              ))}
-              {trashBatches.length === 0 && (
-                <div className="panel flex flex-col items-center px-6 py-14 text-center text-muted">
-                  <ArchiveRestore className="mb-3 h-6 w-6 text-subtle" />
-                  <span className="text-xs">{t.trashEmpty}</span>
-                </div>
-              )}
-            </div>
-          </div>
-        )}
-      </main>
+          {tab === 'mcp' && overview && (
+            <McpTab
+              t={t}
+              busy={busy}
+              coldThresholdDays={config?.cold_threshold_days ?? 14}
+              mcp={overview.mcp}
+              onKillOrphan={(pid) => void handleKillOrphan(pid)}
+              onKillAllOrphans={() => void handleKillAllOrphans()}
+            />
+          )}
+
+          {tab === 'doctor' && overview && (
+            <DoctorTab
+              t={t}
+              lang={lang}
+              busy={busy}
+              doctors={overview.doctors}
+              backups={backups}
+              onFixAll={() => void handleDoctorFix(null)}
+              onFixSingle={(id) => void handleDoctorFix([id])}
+              onRestoreBackup={(id) => void handleRestoreBackup(id)}
+              onDeleteBackup={(id) => void handleDeleteBackup(id)}
+              onPruneBackups={() => void handlePruneBackups()}
+            />
+          )}
+
+          {tab === 'trash' && (
+            <TrashTab
+              t={t}
+              lang={lang}
+              busy={busy}
+              config={config}
+              trashBatches={trashBatches}
+              onPruneTrash={() => void handlePruneTrash()}
+              onPurgeAll={() => void handlePurgeAll()}
+              onRestoreBatch={(id) => void handleRestoreBatch(id)}
+              onPurgeBatch={(id) => void handlePurgeBatch(id)}
+            />
+          )}
+
+          {tab === 'settings' && (
+            <SettingsTab
+              t={t}
+              busy={busy}
+              config={config}
+              onSaveConfig={(next) => void handleSaveConfig(next)}
+              onIgnorePath={(p) => void handleIgnorePath(p)}
+              onUnignorePath={(p) => void handleUnignorePath(p)}
+              onIgnoreAgent={(a) => void handleIgnoreAgent(a)}
+              onUnignoreAgent={(a) => void handleUnignoreAgent(a)}
+            />
+          )}
+        </main>
       </div>
 
       {confirmPermanent && (

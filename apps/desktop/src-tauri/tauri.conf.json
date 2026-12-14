@@ -10,7 +10,6 @@
     "frontendDist": "../dist"
   },
   "app": {
-    "macOSPrivateApi": true,
     "windows": [],
     "security": {
       "csp": null
@@ -19,6 +18,17 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "category": "DeveloperTool",
+    "shortDescription": "AI Agent storage cleaner, orphan MCP radar, and config doctor",
+    "longDescription": "Inspect and safely clean AI coding agent caches, terminate orphan stdio MCP processes, auto-heal config files while preserving comments, and restore from a reversible trash time machine.",
+    "macOS": {
+      "minimumSystemVersion": "11.0"
+    },
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser"
+      }
+    },
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

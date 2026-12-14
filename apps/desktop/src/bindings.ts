@@ -6,6 +6,7 @@ import type { InvokeOptions } from "@tauri-apps/api/core";
 /** Commands */
 export const commands = {
 	getOverview: (options: ScanOptions_Deserialize | null, force: boolean | null, _options?: InvokeOptions) => typedError<OverviewReport_Serialize, string>(__TAURI_INVOKE("get_overview", { options, force }, _options)),
+	getScanProgress: (options?: InvokeOptions) => typedError<ScanProgress | null, string>(__TAURI_INVOKE("get_scan_progress", undefined, options)),
 	/**  Disk space of the volume that holds the user's home directory. */
 	getDiskSpace: (options?: InvokeOptions) => typedError<DiskSpace, string>(__TAURI_INVOKE("get_disk_space", undefined, options)),
 	scan: (options: ScanOptions_Deserialize | null, _options?: InvokeOptions) => typedError<ScanResult[], string>(__TAURI_INVOKE("scan", { options }, _options)),
@@ -14,15 +15,43 @@ export const commands = {
 	restoreTrashBatch: (batchId: string, options?: InvokeOptions) => typedError<RestoreReport, string>(__TAURI_INVOKE("restore_trash_batch", { batchId }, options)),
 	purgeTrashBatch: (batchId: string, options?: InvokeOptions) => typedError<null, string>(__TAURI_INVOKE("purge_trash_batch", { batchId }, options)),
 	purgeAllTrash: (options?: InvokeOptions) => typedError<number, string>(__TAURI_INVOKE("purge_all_trash", undefined, options)),
+	pruneTrash: (maxAgeDays: number | null, maxSizeMb: number | null, options?: InvokeOptions) => typedError<PruneTrashReport, string>(__TAURI_INVOKE("prune_trash", { maxAgeDays, maxSizeMb }, options)),
 	runDoctor: (options?: InvokeOptions) => typedError<DoctorReport_Serialize[], string>(__TAURI_INVOKE("run_doctor", undefined, options)),
-	fixDoctors: (options?: InvokeOptions) => typedError<DoctorFixReport_Serialize, string>(__TAURI_INVOKE("fix_doctors", undefined, options)),
+	fixDoctors: (issueIds: string[] | null, options?: InvokeOptions) => typedError<DoctorFixReport_Serialize, string>(__TAURI_INVOKE("fix_doctors", { issueIds }, options)),
+	listBackups: (options?: InvokeOptions) => typedError<BackupEntry[], string>(__TAURI_INVOKE("list_backups", undefined, options)),
+	restoreBackup: (backupId: string, options?: InvokeOptions) => typedError<BackupRestoreReport, string>(__TAURI_INVOKE("restore_backup", { backupId }, options)),
+	deleteBackup: (backupId: string, options?: InvokeOptions) => typedError<null, string>(__TAURI_INVOKE("delete_backup", { backupId }, options)),
+	pruneBackups: (keepCount: number | null, options?: InvokeOptions) => typedError<PruneBackupsReport, string>(__TAURI_INVOKE("prune_backups", { keepCount }, options)),
+	getConfig: (options?: InvokeOptions) => typedError<CleanerConfig_Serialize, string>(__TAURI_INVOKE("get_config", undefined, options)),
+	saveConfig: (config: CleanerConfig_Deserialize, options?: InvokeOptions) => typedError<CleanerConfig_Serialize, string>(__TAURI_INVOKE("save_config", { config }, options)),
+	ignorePath: (pattern: string, options?: InvokeOptions) => typedError<CleanerConfig_Serialize, string>(__TAURI_INVOKE("ignore_path", { pattern }, options)),
+	unignorePath: (pattern: string, options?: InvokeOptions) => typedError<CleanerConfig_Serialize, string>(__TAURI_INVOKE("unignore_path", { pattern }, options)),
+	ignoreAgent: (agent: string, options?: InvokeOptions) => typedError<CleanerConfig_Serialize, string>(__TAURI_INVOKE("ignore_agent", { agent }, options)),
+	unignoreAgent: (agent: string, options?: InvokeOptions) => typedError<CleanerConfig_Serialize, string>(__TAURI_INVOKE("unignore_agent", { agent }, options)),
 	auditMcp: (options?: InvokeOptions) => typedError<McpAuditReport_Serialize, string>(__TAURI_INVOKE("audit_mcp", undefined, options)),
 	killOrphanMcp: (pid: number, options?: InvokeOptions) => typedError<KillProcessResult, string>(__TAURI_INVOKE("kill_orphan_mcp", { pid }, options)),
 	openDashboard: (options?: InvokeOptions) => typedError<null, string>(__TAURI_INVOKE("open_dashboard", undefined, options)),
 	hideTrayWindow: (options?: InvokeOptions) => typedError<null, string>(__TAURI_INVOKE("hide_tray_window", undefined, options)),
+	setTrayLanguage: (lang: Language, options?: InvokeOptions) => typedError<null, string>(__TAURI_INVOKE("set_tray_language", { lang }, options)),
+	revealInFileManager: (path: string, options?: InvokeOptions) => typedError<null, string>(__TAURI_INVOKE("reveal_in_file_manager", { path }, options)),
 };
 
 /* Types */
+export type BackupEntry = {
+	id: string,
+	originalPath: string,
+	backupPath: string,
+	sizeBytes: number | null,
+	createdAtMs: number | null,
+};
+
+export type BackupRestoreReport = {
+	id: string,
+	originalPath: string,
+	backupPath: string,
+	restored: boolean,
+};
+
 export type CleanOptions = CleanOptions_Serialize | CleanOptions_Deserialize;
 
 export type CleanOptions_Deserialize = {
@@ -65,6 +94,56 @@ export type CleanReport_Serialize = {
 	freedBytes: number | null,
 	items: ScanItem[],
 	errors: string[],
+};
+
+export type CleanerConfig = CleanerConfig_Serialize | CleanerConfig_Deserialize;
+
+export type CleanerConfig_Deserialize = {
+	lang?: Language,
+} & ({
+	exempt_hours?: number,
+} & {
+	exemptHours?: number,
+}) & ({
+	cold_threshold_days?: number,
+} & {
+	coldThresholdDays?: number,
+}) & ({
+	ignored_agents?: string[],
+} & {
+	ignoredAgents?: string[],
+}) & ({
+	ignored_paths?: string[],
+} & {
+	ignoredPaths?: string[],
+}) & ({
+	trash_max_age_days?: number,
+} & {
+	trashMaxAgeDays?: number,
+}) & ({
+	trash_max_size_mb?: number | null,
+} & {
+	trashMaxSizeMb?: number | null,
+}) & ({
+	auto_prune_trash?: boolean,
+} & {
+	autoPruneTrash?: boolean,
+}) & ({
+	backup_max_count?: number,
+} & {
+	backupMaxCount?: number,
+});
+
+export type CleanerConfig_Serialize = {
+	exempt_hours: number,
+	cold_threshold_days: number,
+	lang: Language,
+	ignored_agents: string[],
+	ignored_paths: string[],
+	trash_max_age_days: number,
+	trash_max_size_mb: number | null,
+	auto_prune_trash: boolean,
+	backup_max_count: number,
 };
 
 export type ColdCacheEntry = {
@@ -147,6 +226,7 @@ export type McpAuditReport_Deserialize = {
 	entries: McpEntry_Deserialize[],
 	deadLinks: McpEntry_Deserialize[],
 	duplicates: McpEntry_Deserialize[][],
+	conflicts?: McpEntry_Deserialize[][],
 	orphanProcesses: McpProcessInfo_Deserialize[],
 	coldCaches: ColdCacheEntry[],
 };
@@ -155,6 +235,7 @@ export type McpAuditReport_Serialize = {
 	entries: McpEntry_Serialize[],
 	deadLinks: McpEntry_Serialize[],
 	duplicates: McpEntry_Serialize[][],
+	conflicts: McpEntry_Serialize[][],
 	orphanProcesses: McpProcessInfo_Serialize[],
 	coldCaches: ColdCacheEntry[],
 };
@@ -233,6 +314,17 @@ export type OverviewSummary = {
 	scannedAt: number | null,
 };
 
+export type PruneBackupsReport = {
+	prunedCount: number,
+	freedBytes: number | null,
+};
+
+export type PruneTrashReport = {
+	prunedBatches: number,
+	freedBytes: number | null,
+	prunedBatchIds: string[],
+};
+
 export type RestoreReport = {
 	batchId: string,
 	restored: number,
@@ -266,6 +358,13 @@ export type ScanOptions_Serialize = {
 	exemptHours: number | null,
 	agentFilter: string[] | null,
 	lang: Language | null,
+};
+
+export type ScanProgress = {
+	completed: number,
+	total: number,
+	agent: string,
+	currentBytes: number | null,
 };
 
 export type ScanResult = {

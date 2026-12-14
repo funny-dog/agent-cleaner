@@ -25,6 +25,30 @@ export function formatTimeAgo(
   return lang === 'zh' ? `${days} 天前` : `${days}d ago`;
 }
 
+export const KNOWN_AGENT_OPTIONS = [
+  'claude',
+  'opencode',
+  'codex',
+  'dsh',
+  'gemini',
+  'cursor',
+  'windsurf',
+  'trae',
+  'kiro',
+  'kimi',
+  'qoder',
+  'workbuddy',
+  'codebuddy',
+  'zcode',
+  'devin',
+  'continue',
+  'copilot',
+  'zed',
+  'aider',
+  'ollama',
+  'pkg-cache',
+] as const;
+
 const AGENT_LABELS: Record<string, string> = {
   claude: 'Claude Code',
   opencode: 'OpenCode',
@@ -47,13 +71,30 @@ const AGENT_LABELS: Record<string, string> = {
   copilot: 'GitHub Copilot CLI',
   zed: 'Zed',
   'pkg-cache': 'npx / uv 冷缓存',
+  custom: 'Custom Rules',
+  discovery: 'Discovery',
 };
 
 export function agentLabel(agent: string): string {
   return AGENT_LABELS[agent] ?? agent;
 }
 
+export function baseName(rawPath: string): string {
+  const parts = rawPath.split(/[/\\]+/).filter(Boolean);
+  return parts.length > 0 ? parts[parts.length - 1] : rawPath;
+}
+
+export function normalizePathForCompare(rawPath: string): string {
+  return rawPath.trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+}
+
 /** Free space below 10% of the volume counts as low. */
-export function isDiskLow(disk: { totalBytes: number | null; availableBytes: number | null } | null): boolean {
-  return !!disk?.totalBytes && disk.availableBytes != null && disk.availableBytes / disk.totalBytes < 0.1;
+export function isDiskLow(
+  disk: { totalBytes: number | null; availableBytes: number | null } | null,
+): boolean {
+  return (
+    !!disk?.totalBytes &&
+    disk.availableBytes != null &&
+    disk.availableBytes / disk.totalBytes < 0.1
+  );
 }

@@ -10,6 +10,7 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         .error_handling(ErrorHandlingMode::Result)
         .commands(collect_commands![
             commands::get_overview,
+            commands::get_scan_progress,
             commands::get_disk_space,
             commands::scan,
             commands::clean,
@@ -17,12 +18,25 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             commands::restore_trash_batch,
             commands::purge_trash_batch,
             commands::purge_all_trash,
+            commands::prune_trash,
             commands::run_doctor,
             commands::fix_doctors,
+            commands::list_backups,
+            commands::restore_backup,
+            commands::delete_backup,
+            commands::prune_backups,
+            commands::get_config,
+            commands::save_config,
+            commands::ignore_path,
+            commands::unignore_path,
+            commands::ignore_agent,
+            commands::unignore_agent,
             commands::audit_mcp,
             commands::kill_orphan_mcp,
             commands::open_dashboard,
             commands::hide_tray_window,
+            commands::set_tray_language,
+            commands::reveal_in_file_manager,
         ])
 }
 
@@ -42,7 +56,10 @@ pub fn run() {
     }
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_notification::init())
         .manage(commands::OverviewCache::default())
+        .manage(commands::ScanProgressState::default())
+        .manage(tray::TrayPopoverState::default())
         .invoke_handler(builder.invoke_handler())
         .setup(|app| {
             tray::setup_tray(app.handle())?;
@@ -57,11 +74,25 @@ pub fn run() {
         })
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
-        .run(|_app_handle, event| {
-            // Keep background tray resident even when all windows are closed
-            if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
-                if code.is_none() {
-                    api.prevent_exit();
+        .run(|app_handle, event| {
+            match event {
+                // Keep background tray resident even when all windows are closed
+                tauri::RunEvent::ExitRequested { api, code, .. } => {
+                    if code.is_none() {
+                        api.prevent_exit();
+                    }
+                }
+                #[cfg(target_os = "macos")]
+                tauri::RunEvent::Reopen {
+                    has_visible_windows,
+                    ..
+                } => {
+                    if !has_visible_windows {
+                        let _ = tray::open_dashboard_window(app_handle);
+                    }
+                }
+                _ => {
+                    let _ = app_handle;
                 }
             }
         });

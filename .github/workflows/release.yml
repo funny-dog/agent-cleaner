@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.2.0)'
+        description: 'Release tag (e.g. v0.3.0)'
         required: true
 
 permissions:
@@ -45,6 +45,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
       - name: Build cleaner-cli
         run: cargo build --release -p cleaner-cli --target ${{ matrix.target }} --bin agent-cleaner
       - name: Package archive (Unix)
@@ -63,8 +64,86 @@ jobs:
           name: ${{ matrix.asset }}
           path: dist-artifacts/${{ matrix.asset }}
 
+  build-desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            platform: darwin
+            arch: arm64
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            platform: darwin
+            arch: x64
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            platform: win32
+            arch: x64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - run: npm ci
+      - name: Build macOS desktop bundle
+        if: runner.os == 'macOS'
+        env:
+          CI: true
+        run: |
+          set -euo pipefail
+          npm --workspace=@agent-cleaner/desktop run tauri -- build --target ${{ matrix.target }} --bundles dmg,app
+          mkdir -p dist-artifacts
+          BUNDLE_DIR="target/${{ matrix.target }}/release/bundle"
+          DMG_FILE=$(find "$BUNDLE_DIR/dmg" -maxdepth 1 -name '*.dmg' -print -quit)
+          if [ -z "$DMG_FILE" ]; then
+            echo "Expected .dmg bundle under $BUNDLE_DIR/dmg"
+            exit 1
+          fi
+          cp "$DMG_FILE" "dist-artifacts/agent-cleaner-desktop-${{ matrix.platform }}-${{ matrix.arch }}.dmg"
+          APP_DIR=$(find "$BUNDLE_DIR/macos" -maxdepth 1 -name '*.app' -print -quit)
+          if [ -z "$APP_DIR" ]; then
+            echo "Expected .app bundle under $BUNDLE_DIR/macos"
+            exit 1
+          fi
+          COPYFILE_DISABLE=1 tar -C "$BUNDLE_DIR/macos" -czf "dist-artifacts/agent-cleaner-desktop-${{ matrix.platform }}-${{ matrix.arch }}.app.tar.gz" "$(basename "$APP_DIR")"
+      - name: Build Windows desktop installers
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          CI: true
+        run: |
+          $ErrorActionPreference = 'Stop'
+          npm --workspace=@agent-cleaner/desktop run tauri -- build --target ${{ matrix.target }} --bundles nsis,msi
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+          New-Item -ItemType Directory -Force -Path dist-artifacts | Out-Null
+          $bundleDir = "target/${{ matrix.target }}/release/bundle"
+          $nsis = Get-ChildItem -Path "$bundleDir/nsis" -Filter '*-setup.exe' | Select-Object -First 1
+          if (-not $nsis) {
+            throw "Expected NSIS installer under $bundleDir/nsis"
+          }
+          Copy-Item $nsis.FullName "dist-artifacts/agent-cleaner-desktop-${{ matrix.platform }}-${{ matrix.arch }}-setup.exe" -Force
+          $msi = Get-ChildItem -Path "$bundleDir/msi" -Filter '*.msi' | Select-Object -First 1
+          if (-not $msi) {
+            throw "Expected MSI installer under $bundleDir/msi"
+          }
+          Copy-Item $msi.FullName "dist-artifacts/agent-cleaner-desktop-${{ matrix.platform }}-${{ matrix.arch }}.msi" -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.platform }}-${{ matrix.arch }}
+          path: dist-artifacts/*
+
   publish-release:
-    needs: build-cli
+    needs: [build-cli, build-desktop]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4

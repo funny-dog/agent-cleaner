@@ -9,10 +9,23 @@ pub mod targets;
 pub mod trash;
 pub mod types;
 
-use types::{CleanRecommendation, CleanerContext, OverviewReport, OverviewSummary, ScanOptions};
+use types::{
+    CleanRecommendation, CleanerContext, OverviewReport, OverviewSummary, ScanOptions, ScanProgress,
+};
 
 pub fn get_overview(ctx: &CleanerContext, options: &ScanOptions) -> OverviewReport {
-    let agents = scanner::scan_all(ctx, options);
+    get_overview_with_progress(ctx, options, |_| {})
+}
+
+pub fn get_overview_with_progress<F>(
+    ctx: &CleanerContext,
+    options: &ScanOptions,
+    on_progress: F,
+) -> OverviewReport
+where
+    F: FnMut(ScanProgress) + Send,
+{
+    let agents = scanner::scan_all_with_progress(ctx, options, on_progress);
     let mcp = mcp_auditor::audit_mcp(ctx);
     let doctors = doctor::run_all_doctors(ctx);
     let batches = trash::list_batches(ctx);
@@ -41,5 +54,29 @@ pub fn get_overview(ctx: &CleanerContext, options: &ScanOptions) -> OverviewRepo
         agents,
         mcp,
         doctors,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn test_get_overview_with_progress_emits_stages() {
+        let tmp = TempDir::new().unwrap();
+        let mut ctx = CleanerContext::with_home(tmp.path().to_path_buf());
+        ctx.skip_system_processes = true;
+
+        let mut stages = Vec::new();
+        let report = get_overview_with_progress(&ctx, &ScanOptions::default(), |p| {
+            stages.push(p);
+        });
+        assert!(!stages.is_empty());
+        assert_eq!(
+            stages.last().map(|s| s.completed),
+            stages.last().map(|s| s.total)
+        );
+        assert_eq!(report.summary.trash_batch_count, 0);
     }
 }

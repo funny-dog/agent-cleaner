@@ -28,6 +28,31 @@ jobs:
       - run: cargo clippy -p cleaner-core -p cleaner-cli --all-targets -- -D warnings
       - run: cargo test -p cleaner-core -p cleaner-cli
 
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+      - run: npm ci
+      - run: npm --workspace=@agent-cleaner/desktop run typecheck
+      - run: npm --workspace=@agent-cleaner/desktop run build
+      - run: cargo clippy -p agent-cleaner-desktop --all-targets -- -D warnings
+      - run: cargo test -p agent-cleaner-desktop
+      - if: matrix.os == 'macos-latest'
+        name: Verify Specta TypeScript bindings are up to date
+        run: git diff --exit-code apps/desktop/src/bindings.ts
+
   node-and-dsh-plugin:
     strategy:
       fail-fast: false
