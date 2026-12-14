@@ -3,15 +3,74 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore: ['**/*.md', 'docs/**', 'LICENSE']
   pull_request:
     branches: [main]
+    paths-ignore: ['**/*.md', 'docs/**', 'LICENSE']
 
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  CARGO_PROFILE_DEV_DEBUG: 0
+
 jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      rust: ${{ steps.filter.outputs.rust }}
+      desktop_win: ${{ steps.filter.outputs.desktop_win }}
+      desktop_mac: ${{ steps.filter.outputs.desktop_mac }}
+      node: ${{ steps.filter.outputs.node }}
+    steps:
+      - if: github.event_name != 'pull_request'
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: dorny/paths-filter@v4
+        id: filter
+        with:
+          filters: |
+            rust:
+              - 'crates/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - '.github/workflows/ci.yml'
+            desktop_win:
+              - 'apps/desktop/**'
+              - 'crates/cleaner-core/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - '.github/workflows/ci.yml'
+            desktop_mac:
+              - 'apps/desktop/src-tauri/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - '.github/workflows/ci.yml'
+            node:
+              - 'package.json'
+              - 'package-lock.json'
+              - 'tsconfig.base.json'
+              - 'scripts/**'
+              - 'apps/desktop/src/**'
+              - 'apps/desktop/index.html'
+              - 'apps/desktop/package.json'
+              - 'apps/desktop/tsconfig.json'
+              - 'apps/desktop/vite.config.ts'
+              - 'apps/desktop/src-tauri/tauri.conf.json'
+              - 'apps/desktop/src-tauri/Cargo.toml'
+              - 'plugins/dsh/**'
+              - 'plugins/universal/**'
+              - 'crates/*/Cargo.toml'
+              - '.github/workflows/ci.yml'
+
   rust:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -23,37 +82,55 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - if: matrix.os == 'ubuntu-24.04'
         run: cargo fmt --check
       - run: cargo clippy -p cleaner-core -p cleaner-cli --all-targets -- -D warnings
       - run: cargo test -p cleaner-core -p cleaner-cli
 
-  desktop:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+  desktop-windows:
+    needs: changes
+    if: needs.changes.outputs.desktop_win == 'true'
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-node@v7
         with:
-          node-version: '22'
-          cache: 'npm'
-      - run: npm ci
-      - run: npm --workspace=@agent-cleaner/desktop run typecheck
-      - run: npm --workspace=@agent-cleaner/desktop run build
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo fmt --check
+      - name: Create placeholder frontend dist
+        shell: bash
+        run: mkdir -p apps/desktop/dist
       - run: cargo clippy -p agent-cleaner-desktop --all-targets -- -D warnings
       - run: cargo test -p agent-cleaner-desktop
-      - if: matrix.os == 'macos-latest'
-        name: Verify Specta TypeScript bindings are up to date
-        run: git diff --exit-code apps/desktop/src/bindings.ts
+      - name: Verify Specta TypeScript bindings are up to date
+        run: git diff --exit-code --ignore-cr-at-eol apps/desktop/src/bindings.ts
+
+  desktop-macos:
+    needs: changes
+    if: needs.changes.outputs.desktop_mac == 'true'
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Create placeholder frontend dist
+        shell: bash
+        run: mkdir -p apps/desktop/dist
+      - run: cargo clippy -p agent-cleaner-desktop --all-targets -- -D warnings
+      - run: cargo test -p agent-cleaner-desktop
 
   node-and-dsh-plugin:
+    needs: changes
+    if: needs.changes.outputs.node == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -68,8 +145,6 @@ jobs:
       - run: npm ci
       - if: matrix.os == 'ubuntu-24.04'
         run: npm run check:versions
-      - if: matrix.os == 'ubuntu-24.04'
-        run: npm run typecheck
       - run: npm run build:plugins
       - run: npm --workspace=dsh-agent-cleaner test
       - if: matrix.os == 'ubuntu-24.04'

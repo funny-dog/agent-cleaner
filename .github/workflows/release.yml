@@ -1,5 +1,8 @@
 name: Release
 
+# Recommended release entry point: run workflow_dispatch on `main`
+#   gh workflow run release.yml --ref main -f tag=vX.Y.Z
+# Pushing a `v*` tag remains supported as a fallback.
 on:
   push:
     tags:
@@ -7,8 +10,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.3.0)'
+        description: 'Release tag (e.g. v0.4.2; recommended: run on main)'
         required: true
+        type: string
 
 permissions:
   contents: write
@@ -19,14 +23,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            asset: agent-cleaner-darwin-arm64.tar.gz
-            bin: agent-cleaner
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            asset: agent-cleaner-darwin-x64.tar.gz
-            bin: agent-cleaner
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             asset: agent-cleaner-linux-x64.tar.gz
@@ -42,10 +38,29 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
+      - name: Verify release tag and workspace versions
+        if: matrix.os == 'ubuntu-24.04'
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Error: Invalid release tag '$TAG' (expected format vX.Y.Z)." >&2
+            exit 1
+          fi
+          node scripts/check-versions.mjs
+          PKG_VERSION=$(node -p "require('./package.json').version")
+          if [ "$TAG" != "v${PKG_VERSION}" ]; then
+            echo "Error: Release tag '$TAG' does not match workspace version 'v${PKG_VERSION}'." >&2
+            exit 1
+          fi
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build cleaner-cli
         run: cargo build --release -p cleaner-cli --target ${{ matrix.target }} --bin agent-cleaner
       - name: Package archive (Unix)
@@ -69,11 +84,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-latest
+          - os: macos-15
             target: aarch64-apple-darwin
             platform: darwin
             arch: arm64
-          - os: macos-latest
+          - os: macos-15
             target: x86_64-apple-darwin
             platform: darwin
             arch: x64
@@ -92,6 +107,9 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: npm ci
       - name: Build macOS desktop bundle
         if: runner.os == 'macOS'
@@ -123,6 +141,13 @@ jobs:
             exit 1
           fi
           COPYFILE_DISABLE=1 tar -C "$BUNDLE_DIR/macos" -czf "dist-artifacts/agent-cleaner-desktop-${{ matrix.platform }}-${{ matrix.arch }}.app.tar.gz" "$(basename "$APP_DIR")"
+      - name: Build and package macOS CLI
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          cargo build --release -p cleaner-cli --target ${{ matrix.target }} --bin agent-cleaner
+          mkdir -p dist-artifacts
+          COPYFILE_DISABLE=1 tar -C "target/${{ matrix.target }}/release" -czf "dist-artifacts/agent-cleaner-${{ matrix.platform }}-${{ matrix.arch }}.tar.gz" agent-cleaner
       - name: Build Windows desktop installers
         if: runner.os == 'Windows'
         shell: pwsh
@@ -155,7 +180,6 @@ jobs:
     needs: [build-cli, build-desktop]
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
           path: release-assets
@@ -167,12 +191,17 @@ jobs:
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          TAG="${{ inputs.tag || github.ref_name }}"
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" release-assets/* --clobber
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Error: Invalid release tag '$TAG' (expected format vX.Y.Z)." >&2
+            exit 1
+          fi
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --repo "${{ github.repository }}" --clobber
           else
-            gh release create "$TAG" release-assets/* --title "$TAG" --generate-notes
+            gh release create "$TAG" release-assets/* --repo "${{ github.repository }}" --target "${{ github.sha }}" --title "$TAG" --generate-notes
           fi
 
   publish-npm:
@@ -189,6 +218,7 @@ jobs:
           registry-url: 'https://registry.npmjs.org'
           cache: 'npm'
       - run: npm ci
+      - run: npm run check:versions
       - run: npm run typecheck
       - run: npm run build:plugins
       - run: npm --workspace=dsh-agent-cleaner test

@@ -6,7 +6,7 @@ license = "MIT"
 
 [lib]
 name = "agent_cleaner_desktop_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+crate-type = ["rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
