@@ -33,7 +33,6 @@ export const DICT = {
     scanningTitle: '正在扫描 AI Agent 环境...',
     rescanningTitle: '正在重新扫描环境...',
     scanningSubtitle: '正在检测各工具磁盘缓存、MCP 僵尸进程与配置文件',
-    progressPreparing: '正在初始化扫描器...',
     progressStatus: (agent: string, completed: number, total: number, size: string) =>
       `正在扫描 ${agent} (${completed}/${total}) · 已发现可释放 ${size}`,
     totalDisk: 'Agent 总占用',
@@ -41,7 +40,6 @@ export const DICT = {
     diskSpaceHint: (total: string, pct: number) => `共 ${total} · 已用 ${pct}%`,
     recCard: (n: number) => `推荐清理 (${n} 项)`,
     reclaimCard: '发现可清理总量',
-    statusCard: 'MCP / 配置 / 回收站',
     tabScan: (n: number) => `空间清理 (${n})`,
     tabMcp: (n: number) => `MCP 雷达 (${n})`,
     tabDoctor: (n: number) => `配置自愈 (${n})`,
@@ -146,7 +144,6 @@ export const DICT = {
     scanningTitle: 'Scanning AI Agent Environments...',
     rescanningTitle: 'Rescanning Environments...',
     scanningSubtitle: 'Inspecting disk caches, orphan MCP processes, and config files',
-    progressPreparing: 'Initializing scanner...',
     progressStatus: (agent: string, completed: number, total: number, size: string) =>
       `Scanning ${agent} (${completed}/${total}) · ${size} reclaimable`,
     totalDisk: 'Total Disk Usage',
@@ -154,7 +151,6 @@ export const DICT = {
     diskSpaceHint: (total: string, pct: number) => `of ${total} · ${pct}% used`,
     recCard: (n: number) => `Recommended (${n})`,
     reclaimCard: 'Total Reclaimable',
-    statusCard: 'MCP / Config / Trash',
     tabScan: (n: number) => `Cleanup (${n})`,
     tabMcp: (n: number) => `MCP Radar (${n})`,
     tabDoctor: (n: number) => `Config Doctor (${n})`,

@@ -1,11 +1,10 @@
 use super::{
-    platform_cache_dirs, platform_log_dirs, platform_support_dirs, push_desktop_cache_dirs,
-    push_dir_item, AgentTarget,
+    deduplicate_nested_items, platform_cache_dirs, platform_log_dirs, platform_support_dirs,
+    push_desktop_cache_dirs_cached, push_dir_item_cached, push_subitems_or_dir, AgentTarget,
 };
-use crate::fs_safe::{get_dir_size, get_file_size, safe_mtime_ms};
+use crate::fs_safe::{get_file_size, safe_mtime_ms, DirSizeCache};
 use crate::recommendation::make_item;
 use crate::types::{CleanerContext, ItemStatus, Language, ScanCategory, ScanItem, ScanResult};
-use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -116,6 +115,10 @@ impl AgentTarget for CodexTarget {
 
     fn scan(&self, ctx: &CleanerContext, exempt_hours: u64, lang: Language) -> ScanResult {
         let now_ms = ctx.now();
+        let usage_dirs = self.claimed_dirs(ctx);
+        let mut cache = DirSizeCache::new();
+        cache.index_roots(&usage_dirs);
+
         let codex_dir = ctx.home_dir.join(".codex");
         let mut items: Vec<ScanItem> = Vec::new();
 
@@ -195,8 +198,9 @@ impl AgentTarget for CodexTarget {
         let codex_logs = ctx.home_dir.join("Library/Logs/com.openai.codex");
         let codex_runtimes = ctx.home_dir.join(".cache/codex-runtimes");
 
-        push_desktop_cache_dirs(
+        push_desktop_cache_dirs_cached(
             &mut items,
+            &mut cache,
             "codex",
             &codex_support,
             "Codex",
@@ -205,8 +209,9 @@ impl AgentTarget for CodexTarget {
             now_ms,
             lang,
         );
-        push_desktop_cache_dirs(
+        push_desktop_cache_dirs_cached(
             &mut items,
+            &mut cache,
             "codex",
             &codex_bundle_support,
             "Codex Desktop",
@@ -216,13 +221,14 @@ impl AgentTarget for CodexTarget {
             lang,
         );
 
-        for (dir, category, zh, en, status) in [
+        for (dir, category, zh, en, status, subitems) in [
             (
                 codex_dir.join("tmp"),
                 ScanCategory::Tmp,
                 "Codex 临时文件目录 (tmp)",
                 "Codex temporary files directory (tmp)",
                 ItemStatus::Active,
+                false,
             ),
             (
                 codex_dir.join(".tmp"),
@@ -230,6 +236,7 @@ impl AgentTarget for CodexTarget {
                 "Codex 临时文件目录 (.tmp)",
                 "Codex temporary files directory (.tmp)",
                 ItemStatus::Active,
+                false,
             ),
             (
                 codex_dir.join("archived_sessions"),
@@ -237,6 +244,7 @@ impl AgentTarget for CodexTarget {
                 "Codex 历史归档会话",
                 "Codex archived sessions",
                 ItemStatus::Cold,
+                true,
             ),
             (
                 codex_dir.join("backups"),
@@ -244,6 +252,7 @@ impl AgentTarget for CodexTarget {
                 "Codex 历史配置与状态备份",
                 "Codex historical configuration & state backups",
                 ItemStatus::Cold,
+                true,
             ),
             (
                 codex_dir.join("cache"),
@@ -251,6 +260,7 @@ impl AgentTarget for CodexTarget {
                 "Codex 模型与响应缓存",
                 "Codex model & response cache",
                 ItemStatus::Active,
+                false,
             ),
             (
                 codex_dir.join("visualizations"),
@@ -258,6 +268,7 @@ impl AgentTarget for CodexTarget {
                 "Codex 生成的可视化产物缓存",
                 "Codex generated visualization artifacts",
                 ItemStatus::Active,
+                true,
             ),
             (
                 codex_app_cache.clone(),
@@ -265,6 +276,7 @@ impl AgentTarget for CodexTarget {
                 "Codex macOS 系统应用缓存",
                 "Codex macOS Caches",
                 ItemStatus::Active,
+                false,
             ),
             (
                 codex_dir_cache.clone(),
@@ -272,6 +284,7 @@ impl AgentTarget for CodexTarget {
                 "Codex macOS 桌面缓存",
                 "Codex macOS desktop Caches",
                 ItemStatus::Active,
+                false,
             ),
             (
                 codex_logs.clone(),
@@ -279,6 +292,7 @@ impl AgentTarget for CodexTarget {
                 "Codex macOS 系统运行日志",
                 "Codex macOS Library logs",
                 ItemStatus::Active,
+                false,
             ),
             (
                 codex_runtimes.clone(),
@@ -286,27 +300,45 @@ impl AgentTarget for CodexTarget {
                 "Codex 运行时容器镜像缓存 (~/.cache/codex-runtimes)",
                 "Codex runtime bundle cache",
                 ItemStatus::Cold,
+                true,
             ),
         ] {
-            push_dir_item(
-                &mut items,
-                "codex",
-                &dir,
-                category,
-                lang.tr(zh, en),
-                status,
-                true,
-                exempt_hours,
-                now_ms,
-                lang,
-            );
+            if subitems {
+                push_subitems_or_dir(
+                    &mut items,
+                    &mut cache,
+                    "codex",
+                    &dir,
+                    category,
+                    lang.tr(zh, en),
+                    status,
+                    true,
+                    exempt_hours,
+                    now_ms,
+                    lang,
+                );
+            } else {
+                push_dir_item_cached(
+                    &mut items,
+                    &mut cache,
+                    "codex",
+                    &dir,
+                    category,
+                    lang.tr(zh, en),
+                    status,
+                    true,
+                    exempt_hours,
+                    now_ms,
+                    lang,
+                );
+            }
         }
 
-        let mut extra_dirs = Vec::new();
         for dir in platform_support_dirs(ctx, "Codex") {
             if dir != codex_support {
-                push_desktop_cache_dirs(
+                push_desktop_cache_dirs_cached(
                     &mut items,
+                    &mut cache,
                     "codex",
                     &dir,
                     "Codex",
@@ -315,13 +347,13 @@ impl AgentTarget for CodexTarget {
                     now_ms,
                     lang,
                 );
-                extra_dirs.push(dir);
             }
         }
         for dir in platform_cache_dirs(ctx, "Codex") {
             if dir != codex_dir_cache {
-                push_dir_item(
+                push_dir_item_cached(
                     &mut items,
+                    &mut cache,
                     "codex",
                     &dir,
                     ScanCategory::Cache,
@@ -332,13 +364,13 @@ impl AgentTarget for CodexTarget {
                     now_ms,
                     lang,
                 );
-                extra_dirs.push(dir);
             }
         }
         for dir in platform_log_dirs(ctx, "Codex") {
             if dir != codex_logs {
-                push_dir_item(
+                push_dir_item_cached(
                     &mut items,
+                    &mut cache,
                     "codex",
                     &dir,
                     ScanCategory::Log,
@@ -349,25 +381,11 @@ impl AgentTarget for CodexTarget {
                     now_ms,
                     lang,
                 );
-                extra_dirs.push(dir);
             }
         }
 
-        let mut seen = HashSet::new();
-        let extra_usage: u64 = extra_dirs
-            .iter()
-            .filter(|d| seen.insert((*d).clone()))
-            .map(|d| get_dir_size(d))
-            .sum();
-
-        let disk_usage_bytes = get_dir_size(&codex_dir)
-            + get_dir_size(&codex_support)
-            + get_dir_size(&codex_bundle_support)
-            + get_dir_size(&codex_app_cache)
-            + get_dir_size(&codex_dir_cache)
-            + get_dir_size(&codex_logs)
-            + get_dir_size(&codex_runtimes)
-            + extra_usage;
+        let items = deduplicate_nested_items(items);
+        let disk_usage_bytes = cache.total_usage_bytes(&usage_dirs);
         let total_bytes = items.iter().map(|i| i.size_bytes).sum();
 
         ScanResult {

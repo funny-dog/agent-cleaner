@@ -1301,3 +1301,455 @@ fn test_windows_appdata_mcp_and_agent_discovery() {
         .expect("expected unknown AppData/Roaming agent to be discovered");
     assert!(custom.items.iter().any(|i| i.path.ends_with("logs")));
 }
+
+#[test]
+fn test_argument_level_dead_link_detection_and_doctor_fix() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+
+    // Hermetic fake runner binaries so tests do not depend on host PATH
+    let bin_dir = home.join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let make_runner = |name: &str| {
+        #[cfg(windows)]
+        let fname = format!("{name}.exe");
+        #[cfg(not(windows))]
+        let fname = name.to_string();
+        let p = bin_dir.join(fname);
+        fs::write(&p, "stub").unwrap();
+        p.to_string_lossy().to_string()
+    };
+    let fake_node = make_runner("node");
+    let fake_python = make_runner("python3");
+    let fake_uv = make_runner("uv");
+
+    // Existing & missing local MCP targets
+    let good_js = home.join("mcp/good.js");
+    fs::create_dir_all(good_js.parent().unwrap()).unwrap();
+    fs::write(&good_js, "console.log('ok')").unwrap();
+    let missing_js = home.join("mcp/deleted.js");
+
+    let uv_good_dir = home.join("uv-good");
+    fs::create_dir_all(&uv_good_dir).unwrap();
+    fs::write(uv_good_dir.join("server.py"), "print('ok')").unwrap();
+    let uv_missing_dir = home.join("uv-missing");
+
+    // 1. Claude JSONC settings with alive, dead script, dead tilde python, template var, and -m module
+    let claude_cfg = home.join(".claude/settings.json");
+    fs::create_dir_all(claude_cfg.parent().unwrap()).unwrap();
+    fs::write(
+        &claude_cfg,
+        format!(
+            r#"{{
+  // Keep Claude comment
+  "mcpServers": {{
+    "alive_node": {{ "command": {}, "args": [{}] }},
+    "dead_node_script": {{ "command": {}, "args": [{}] }},
+    "dead_py_tilde": {{ "command": {}, "args": ["~/mcp/deleted.py"] }},
+    "template_var_ok": {{ "command": {}, "args": ["${{workspaceFolder}}/dist/index.js"] }},
+    "python_module_ok": {{ "command": {}, "args": ["-m", "mcp_server_git", "--repo", "/nonexistent/repo"] }}
+  }}
+}}
+"#,
+            json!(fake_node),
+            json!(good_js.to_string_lossy()),
+            json!(fake_node),
+            json!(missing_js.to_string_lossy()),
+            json!(fake_python),
+            json!(fake_node),
+            json!(fake_python),
+        ),
+    )
+    .unwrap();
+
+    // 2. Codex TOML with alive uv --directory and dead uv --directory
+    let codex_cfg = home.join(".codex/config.toml");
+    fs::create_dir_all(codex_cfg.parent().unwrap()).unwrap();
+    fs::write(
+        &codex_cfg,
+        format!(
+            r#"# Keep Codex comment
+[mcp_servers.alive_uv]
+command = {}
+args = ["--directory", {}, "run", "server.py"]
+
+[mcp_servers.dead_uv_dir]
+command = {}
+args = ["--directory", {}, "run", "my-mcp"]
+"#,
+            json!(fake_uv),
+            json!(uv_good_dir.to_string_lossy()),
+            json!(fake_uv),
+            json!(uv_missing_dir.to_string_lossy()),
+        ),
+    )
+    .unwrap();
+
+    // 3. DSH YAML with dead relative script inside existing uv --directory
+    let dsh_cfg = home.join(".dsh/settings.yaml");
+    fs::create_dir_all(dsh_cfg.parent().unwrap()).unwrap();
+    fs::write(
+        &dsh_cfg,
+        format!(
+            r#"# Keep DSH comment
+mcpServers:
+  alive_yaml:
+    command: {}
+    args:
+      - {}
+  dead_uv_script:
+    command: {}
+    args:
+      - --directory
+      - {}
+      - run
+      - missing_entry.py
+"#,
+            json!(fake_node),
+            json!(good_js.to_string_lossy()),
+            json!(fake_uv),
+            json!(uv_good_dir.to_string_lossy()),
+        ),
+    )
+    .unwrap();
+
+    let ctx = old_ctx(home);
+
+    // MCP audit detects exact 4 argument-level dead links with 0 false positives
+    let mcp = audit_mcp(&ctx);
+    let dead_names: Vec<&str> = mcp.dead_links.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(dead_names.len(), 4, "dead_links: {dead_names:?}");
+    assert!(dead_names.contains(&"dead_node_script"));
+    assert!(dead_names.contains(&"dead_py_tilde"));
+    assert!(dead_names.contains(&"dead_uv_dir"));
+    assert!(dead_names.contains(&"dead_uv_script"));
+
+    // Doctor reports all 4 issues with descriptive missing-local-path messages
+    let initial = run_all_doctors(&ctx);
+    let issues: Vec<_> = initial.iter().flat_map(|r| &r.issues).collect();
+    assert_eq!(issues.len(), 4, "doctor issues: {issues:?}");
+    assert!(issues
+        .iter()
+        .all(|i| i.auto_fixable && i.message.contains("references missing local path:")));
+
+    // Fix removes all 4 dead entries while preserving comments and alive/template entries
+    let fix = fix_all_doctors(&ctx).unwrap();
+    assert_eq!(fix.fixed_count, 4);
+    assert!(fix.reports.iter().all(|r| r.healthy));
+
+    let fixed_claude = fs::read_to_string(&claude_cfg).unwrap();
+    assert!(fixed_claude.contains("// Keep Claude comment"));
+    assert!(fixed_claude.contains("alive_node"));
+    assert!(fixed_claude.contains("template_var_ok"));
+    assert!(fixed_claude.contains("python_module_ok"));
+    assert!(!fixed_claude.contains("dead_node_script"));
+    assert!(!fixed_claude.contains("dead_py_tilde"));
+
+    let fixed_codex = fs::read_to_string(&codex_cfg).unwrap();
+    assert!(fixed_codex.contains("# Keep Codex comment"));
+    assert!(fixed_codex.contains("[mcp_servers.alive_uv]"));
+    assert!(!fixed_codex.contains("dead_uv_dir"));
+
+    let fixed_dsh = fs::read_to_string(&dsh_cfg).unwrap();
+    assert!(fixed_dsh.contains("# Keep DSH comment"));
+    assert!(fixed_dsh.contains("alive_yaml:"));
+    assert!(!fixed_dsh.contains("dead_uv_script"));
+}
+
+#[test]
+fn test_subitem_scanning_protects_active_and_cleans_stale_entries() {
+    use std::time::{Duration, SystemTime};
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    let old_time = SystemTime::now() - Duration::from_secs(72 * 3600);
+
+    let write_with_age = |path: &Path, data: &[u8], is_old: bool| {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, data).unwrap();
+        if is_old {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(old_time)
+                .unwrap();
+        }
+    };
+
+    // 1. Gemini Antigravity brain: 1 old conversation + 1 active conversation
+    let ag_old = home.join(".gemini/antigravity/brain/conv-old/note.md");
+    let ag_active = home.join(".gemini/antigravity/brain/conv-active/note.md");
+    write_with_age(&ag_old, b"old brain archive", true);
+    write_with_age(&ag_active, b"active brain session", false);
+
+    // 2. Cursor projects: 1 old project + 1 active project
+    let cursor_old = home.join(".cursor/projects/proj-old/cache.bin");
+    let cursor_active = home.join(".cursor/projects/proj-active/cache.bin");
+    write_with_age(&cursor_old, b"old project cache", true);
+    write_with_age(&cursor_active, b"active project cache", false);
+
+    // 3. OpenCode snapshot: 1 old shadow git repo + 1 active shadow git repo
+    let oc_old = home.join(".local/share/opencode/snapshot/snap-old/pack.dat");
+    let oc_active = home.join(".local/share/opencode/snapshot/snap-active/pack.dat");
+    write_with_age(&oc_old, b"old snapshot pack", true);
+    write_with_age(&oc_active, b"active snapshot pack", false);
+
+    // 4. Codex archived_sessions: 1 old file + 1 active file
+    let codex_old = home.join(".codex/archived_sessions/old-session.jsonl");
+    let codex_active = home.join(".codex/archived_sessions/active-session.jsonl");
+    write_with_age(&codex_old, b"{\"old\":true}\n", true);
+    write_with_age(&codex_active, b"{\"active\":true}\n", false);
+
+    // 5. Claude file-history: 1 old session dir + 1 active session dir
+    let claude_old = home.join(".claude/file-history/sess-old/v1.txt");
+    let claude_active = home.join(".claude/file-history/sess-active/v1.txt");
+    write_with_age(&claude_old, b"old file history", true);
+    write_with_age(&claude_active, b"active file history", false);
+
+    // Use real wall-clock time so 24h active session guard applies
+    let mut ctx = CleanerContext::with_home(home.to_path_buf());
+    ctx.skip_system_processes = true;
+
+    let results = scan_all(
+        &ctx,
+        &ScanOptions {
+            exempt_hours: Some(24),
+            agent_filter: None,
+            lang: Some(Language::En),
+        },
+    );
+
+    let find_item = |agent: &str, suffix: &str| {
+        results
+            .iter()
+            .find(|r| r.agent == agent)
+            .unwrap_or_else(|| panic!("missing agent {agent}"))
+            .items
+            .iter()
+            .find(|i| path_ends_with(&i.path, suffix))
+            .unwrap_or_else(|| panic!("missing sub-item {suffix} for agent {agent}"))
+    };
+
+    // Active sub-items MUST be Exempt; old sub-items MUST be cleanable (NOT blocked by active sibling)
+    assert_eq!(
+        find_item("gemini", "brain/conv-active").recommendation,
+        CleanRecommendation::Exempt
+    );
+    assert_eq!(
+        find_item("gemini", "brain/conv-old").recommendation,
+        CleanRecommendation::Optional
+    );
+
+    assert_eq!(
+        find_item("cursor", "projects/proj-active").recommendation,
+        CleanRecommendation::Exempt
+    );
+    assert_eq!(
+        find_item("cursor", "projects/proj-old").recommendation,
+        CleanRecommendation::Recommended
+    );
+
+    assert_eq!(
+        find_item("opencode", "snapshot/snap-active").recommendation,
+        CleanRecommendation::Exempt
+    );
+    assert_eq!(
+        find_item("opencode", "snapshot/snap-old").recommendation,
+        CleanRecommendation::Optional
+    );
+
+    assert_eq!(
+        find_item("codex", "archived_sessions/active-session.jsonl").recommendation,
+        CleanRecommendation::Exempt
+    );
+    assert_eq!(
+        find_item("codex", "archived_sessions/old-session.jsonl").recommendation,
+        CleanRecommendation::Optional
+    );
+
+    assert_eq!(
+        find_item("claude", "file-history/sess-active").recommendation,
+        CleanRecommendation::Exempt
+    );
+    assert_eq!(
+        find_item("claude", "file-history/sess-old").recommendation,
+        CleanRecommendation::Recommended
+    );
+
+    // Cleaning non-exempt items must remove all 5 old sub-items while preserving all 5 active ones
+    let clean_report = clean(
+        &ctx,
+        &CleanOptions {
+            exempt_hours: Some(24),
+            dry_run: false,
+            agent_filter: None,
+            selected_ids: None,
+            only_recommended: false,
+            lang: Some(Language::En),
+            permanent: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(clean_report.cleaned_count, 5);
+    assert!(!ag_old.exists() && ag_active.exists());
+    assert!(!cursor_old.exists() && cursor_active.exists());
+    assert!(!oc_old.exists() && oc_active.exists());
+    assert!(!codex_old.exists() && codex_active.exists());
+    assert!(!claude_old.exists() && claude_active.exists());
+
+    // Batch restore brings back all 5 cleaned sub-items
+    let batch_id = clean_report.batch_id.expect("batch_id");
+    let restore = restore_batch(&ctx, &batch_id).unwrap();
+    assert_eq!(restore.restored, 5);
+    assert!(
+        ag_old.exists()
+            && cursor_old.exists()
+            && oc_old.exists()
+            && codex_old.exists()
+            && claude_old.exists()
+    );
+}
+
+#[test]
+fn test_nested_size_no_double_counting_across_targets() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+
+    // 1. Windows-style nested support + Cache + logs under AppData/Local/Cursor
+    let cursor_local = home.join("AppData/Local/Cursor");
+    fs::create_dir_all(cursor_local.join("Cache")).unwrap();
+    fs::create_dir_all(cursor_local.join("logs")).unwrap();
+    fs::write(cursor_local.join("Cache/c.bin"), vec![1u8; 1000]).unwrap();
+    fs::write(cursor_local.join("logs/l.log"), vec![2u8; 500]).unwrap();
+    fs::write(cursor_local.join("state.db"), vec![3u8; 250]).unwrap();
+
+    // 2. Claude orphan project directory containing a >10MB bloated JSONL file
+    let missing_proj = home.join("deleted-big-proj");
+    let orphan_dir = home.join(".claude/projects/-Users-me-deleted-big-proj");
+    fs::create_dir_all(&orphan_dir).unwrap();
+    let mut big_jsonl =
+        format!("{}\n", json!({ "cwd": missing_proj.to_string_lossy() })).into_bytes();
+    big_jsonl.resize(10 * 1024 * 1024 + 2048, b' ');
+    let expected_claude_bytes = big_jsonl.len() as u64;
+    fs::write(orphan_dir.join("huge.jsonl"), &big_jsonl).unwrap();
+
+    let ctx = old_ctx(home);
+    let results = scan_all(
+        &ctx,
+        &ScanOptions {
+            exempt_hours: Some(24),
+            agent_filter: Some(vec!["cursor".to_string(), "claude".to_string()]),
+            lang: Some(Language::En),
+        },
+    );
+
+    let cursor = results.iter().find(|r| r.agent == "cursor").unwrap();
+    // Exact sum: 1000 + 500 + 250 = 1750 (NOT double-counting Cache or logs!)
+    assert_eq!(cursor.disk_usage_bytes, 1750);
+    // Cleanable: Cache (1000) + logs (500) = 1500
+    assert_eq!(cursor.total_bytes, 1500);
+
+    let claude = results.iter().find(|r| r.agent == "claude").unwrap();
+    // Only OrphanSession emitted (NOT both OrphanSession + nested BloatedJsonl)
+    assert_eq!(claude.items.len(), 1);
+    assert_eq!(claude.items[0].category, ScanCategory::OrphanSession);
+    assert_eq!(claude.total_bytes, expected_claude_bytes);
+    assert_eq!(claude.disk_usage_bytes, expected_claude_bytes);
+}
+
+#[test]
+fn test_subitem_empty_sibling_protection_and_merged_custom_target_usage() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+
+    // 1. Sub-item dir with 1 old non-empty child + 1 newly created empty child (active session)
+    // Must emit ONLY the old child and NEVER fall back to removing the container dir / empty sibling.
+    let fh_dir = home.join(".claude/file-history");
+    let old_sess = fh_dir.join("sess-old");
+    let active_empty_sess = fh_dir.join("sess-active-empty");
+    fs::create_dir_all(&old_sess).unwrap();
+    fs::create_dir_all(&active_empty_sess).unwrap();
+    let old_file = old_sess.join("v1.txt");
+    fs::write(&old_file, vec![7u8; 600]).unwrap();
+    let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(72 * 3600);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&old_file)
+        .unwrap()
+        .set_modified(old_time)
+        .unwrap();
+
+    // 2. Custom target augmenting built-in `claude` with overlapping subdir inside `~/.claude`
+    let extra_cache = home.join(".claude/custom-cache");
+    fs::create_dir_all(&extra_cache).unwrap();
+    let extra_file = extra_cache.join("c.bin");
+    fs::write(&extra_file, vec![9u8; 400]).unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&extra_file)
+        .unwrap()
+        .set_modified(old_time)
+        .unwrap();
+
+    let cfg_dir = home.join(".agent-cleaner");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    fs::write(
+        cfg_dir.join("targets.toml"),
+        r#"
+[[targets]]
+id = "claude"
+usage_dirs = ["~/.claude"]
+cleanable = [
+  { path = "~/.claude/custom-cache", category = "cache", description = "Custom Claude cache" }
+]
+"#,
+    )
+    .unwrap();
+
+    let ctx = CleanerContext::with_home(home.to_path_buf());
+    let results = scan_all(
+        &ctx,
+        &ScanOptions {
+            exempt_hours: Some(24),
+            agent_filter: Some(vec!["claude".to_string()]),
+            lang: Some(Language::En),
+        },
+    );
+    let claude = results.iter().find(|r| r.agent == "claude").unwrap();
+
+    // Merged built-in + custom `claude` must NOT double-count `~/.claude` (600 + 400 = 1000)
+    assert_eq!(claude.disk_usage_bytes, 1000);
+    assert_eq!(claude.total_bytes, 1000);
+
+    // Must emit `file-history/sess-old` (NOT parent `file-history`)
+    assert!(claude
+        .items
+        .iter()
+        .any(|i| path_ends_with(&i.path, ".claude/file-history/sess-old")));
+    assert!(!claude
+        .items
+        .iter()
+        .any(|i| path_ends_with(&i.path, ".claude/file-history")));
+
+    // Cleaning removes `sess-old` and `custom-cache` while preserving `sess-active-empty` & `file-history`
+    let report = clean(
+        &ctx,
+        &CleanOptions {
+            exempt_hours: Some(24),
+            dry_run: false,
+            agent_filter: Some(vec!["claude".to_string()]),
+            selected_ids: None,
+            only_recommended: false,
+            lang: Some(Language::En),
+            permanent: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(report.cleaned_count, 2);
+    assert!(!old_sess.exists());
+    assert!(!extra_cache.exists());
+    assert!(fh_dir.exists() && active_empty_sess.exists());
+}

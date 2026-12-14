@@ -48,7 +48,7 @@ function readPluginVersion(): string {
   } catch {
     // ignore and fallback
   }
-  return '0.3.0';
+  return '0.4.0';
 }
 
 export const PLUGIN_VERSION = readPluginVersion();

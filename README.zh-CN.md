@@ -16,15 +16,15 @@
 - **客户端插件 (`plugins/`)**：
   - `plugins/universal`：适用于 Claude Code、Cursor、Antigravity 的通用插件（MCP + `SKILL.md` + 斜杠命令）。
   - `plugins/dsh`（[`dsh-agent-cleaner`](plugins/dsh/README.zh-CN.md)）：适用于 DeepSeek Harness (DSH) 的 Cordis 插件与侧边栏面板。
-- **桌面应用 (`apps/desktop`)**：Claude 风格的 Tauri 仪表盘与托盘，显示主目录所在磁盘的剩余空间（低于 10% 时高亮警告）。
 
 ## 安全机制与特性
 
 1. **Claude Code 孤儿会话精准识别**：流式读取最新 `.jsonl` 前 30 行提取真实工作目录 `cwd`，避免按目录名连字符拆分导致误判；自动识别并保护未挂载的 `/Volumes/*`、`/mnt/*`、`/run/media/*` 与 Windows 盘符/UNC 路径，同时检测 `> 10MB` 的膨胀会话文件。
-2. **多工具与 Windows 深度覆盖**：支持清理 OpenCode Shadow Git 快照、Codex `sessions/` 历史日志、DSH profile 下未声明的残留包（含 `@scope/pkg`）、长期未访问的 `npm/_npx` / `uv` / `pnpm` / `playwright` 冷缓存，以及 Windows `AppData/Roaming` 与 `AppData/Local` 下的应用与 MCP 配置。
-3. **保注释配置修复与备份回滚 (`doctor` / `backups`)**：基于 `jsonc-parser`、`toml_edit` 与 YAML CST/AST 全局或按 `issueIds` 选择性修复失效 MCP 配置，完整保留原有注释与缩进，写入前自动备份至 `~/.agent-cleaner/backups/` 并支持一键回滚（`ac backups restore <id>`）。
-4. **孤儿 MCP 进程查杀与冲突审计 (`mcp`)**：检测跨 Agent 同名冲突（`conflicts`）与重复配置，通过 `sysinfo` 定位孤儿 stdio MCP 进程（Unix `PPID=1` 与 Windows 父进程已退出的孤儿进程），按 `SIGTERM -> SIGKILL`（Windows `taskkill /T -> /F /T`）优雅退出，不触碰常驻 SSE/HTTP 服务。
-5. **跨平台可逆回收站与白名单 (`trash` / `config`)**：默认豁免 24 小时内修改过的活跃文件及 `~/.agent-cleaner/config.toml` 白名单路径。清理项通过盘符安全的相对路径移入 `~/.agent-cleaner/trash/<batchId>/`，支持跨分区回退、过期/超额自动淘汰（`ac restore --prune`）以及一键原路还原（`ac restore <batchId>`）。
+2. **高频膨胀目录子项级扫描与单趟目录测速**：对 Antigravity `brain`/`conversations`、Cursor `projects`、OpenCode `snapshot`/`storage`、Codex `archived_sessions`、Claude `file-history`/`shell-snapshots`、Kimi `sessions`、DSH `attachments` 等高频膨胀目录展开到子项粒度并结合递归最新修改时间判断，避免单个活跃会话导致整个数 GB 目录全部 `Exempt` 或误删活跃会话；底层引入单趟目录索引（`DirSizeCache`）与嵌套路径去重，消除重复目录遍历并杜绝父子目录体积重复统计。
+3. **多工具与 Windows 深度覆盖**：支持清理 OpenCode Shadow Git 快照、Codex `sessions/` 历史日志、DSH profile 下未声明的残留包（含 `@scope/pkg`）、长期未访问的 `npm/_npx` / `uv` / `pnpm` / `playwright` 冷缓存，以及 Windows `AppData/Roaming` 与 `AppData/Local` 下的应用与 MCP 配置。
+4. **保注释配置修复与参数级死链检测 (`doctor` / `backups`)**：基于 `jsonc-parser`、`toml_edit` 与 YAML CST/AST 全局或按 `issueIds` 选择性修复失效 MCP 配置——不仅检测缺失的可执行命令，还深入检测 `node`、`python`、`uv --directory/--project`、`tsx`、`bun`、`deno`、`pnpm`/`yarn`/`npm`、`cmd /c`、`env` 等启动器参数中指向已删除本地脚本或目录的死链（跨 Unix/Windows 路径，自动豁免 `${workspaceFolder}`/`%VAR%` 等未展开模板变量与未挂载外置盘）；完整保留原有注释与缩进，写入前自动备份至 `~/.agent-cleaner/backups/` 并支持一键回滚（`ac backups restore <id>`）。
+5. **孤儿 MCP 进程查杀与冲突审计 (`mcp`)**：检测跨 Agent 同名冲突（`conflicts`）、重复配置以及命令/参数级死链（`deadLinks`），通过 `sysinfo` 定位孤儿 stdio MCP 进程（Unix `PPID=1` 与 Windows 父进程已退出的孤儿进程），按 `SIGTERM -> SIGKILL`（Windows `taskkill /T -> /F /T`）优雅退出，不触碰常驻 SSE/HTTP 服务。
+6. **跨平台可逆回收站与白名单 (`trash` / `config`)**：默认豁免 24 小时内修改过的活跃文件及 `~/.agent-cleaner/config.toml` 白名单路径。清理项通过盘符安全的相对路径移入 `~/.agent-cleaner/trash/<batchId>/`，支持跨分区回退、过期/超额自动淘汰（`ac restore --prune`）以及一键原路还原（`ac restore <batchId>`）。
 
 ## 目录结构
 
@@ -133,10 +133,12 @@ npx -y dsh-agent-cleaner setup --uninstall
 ## 构建与测试
 
 ```bash
-cargo build --release -p cleaner-cli
+cargo fmt --check
+cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+npm run check:versions
 npm run typecheck
-npm --workspace=dsh-agent-cleaner run build
+npm run build:plugins
 npm --workspace=dsh-agent-cleaner test
 ```
 

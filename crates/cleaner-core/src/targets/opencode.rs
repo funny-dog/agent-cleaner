@@ -1,5 +1,5 @@
-use super::{push_dir_item, AgentTarget};
-use crate::fs_safe::get_dir_size;
+use super::{deduplicate_nested_items, push_dir_item_cached, push_subitems_or_dir, AgentTarget};
+use crate::fs_safe::DirSizeCache;
 use crate::types::{CleanerContext, ItemStatus, Language, ScanCategory, ScanItem, ScanResult};
 use std::path::PathBuf;
 
@@ -23,125 +23,99 @@ impl AgentTarget for OpenCodeTarget {
 
     fn scan(&self, ctx: &CleanerContext, exempt_hours: u64, lang: Language) -> ScanResult {
         let now_ms = ctx.now();
+        let usage_dirs = self.claimed_dirs(ctx);
+        let mut cache = DirSizeCache::new();
+        cache.index_roots(&usage_dirs);
+
         let dot_dir = ctx.home_dir.join(".opencode");
         let share_dir = ctx.home_dir.join(".local/share/opencode");
-        let config_dir = ctx.home_dir.join(".config/opencode");
         let cache_dir = ctx.home_dir.join(".cache/opencode");
         let win_roaming_dir = ctx.home_dir.join("AppData/Roaming/opencode");
         let win_local_dir = ctx.home_dir.join("AppData/Local/opencode");
         let mut items: Vec<ScanItem> = Vec::new();
 
-        for (dir, category, zh, en) in [
+        for (dir, category, zh, en, subitems) in [
             (
                 share_dir.join("snapshot"),
                 ScanCategory::Snapshot,
                 "OpenCode Shadow Git 快照仓库",
                 "OpenCode shadow Git snapshots",
+                true,
             ),
             (
                 share_dir.join("storage"),
                 ScanCategory::Cache,
                 "OpenCode 本地存储缓存",
                 "OpenCode local storage cache",
+                true,
             ),
             (
                 share_dir.join("log"),
                 ScanCategory::Log,
                 "OpenCode 运行日志",
                 "OpenCode application logs",
+                false,
             ),
             (
                 share_dir.join("bin"),
                 ScanCategory::Cache,
                 "OpenCode 语言服务与工具二进制缓存",
                 "OpenCode language service & tools binary cache",
+                false,
             ),
             (
                 cache_dir.clone(),
                 ScanCategory::Cache,
                 "OpenCode XDG 缓存目录",
                 "OpenCode XDG cache directory",
+                false,
             ),
             (
                 dot_dir.join("logs"),
                 ScanCategory::Log,
                 "OpenCode 本地运行日志",
                 "OpenCode dotdir runtime logs",
+                false,
             ),
             (
                 dot_dir.join("cache"),
                 ScanCategory::Cache,
                 "OpenCode 本地缓存目录",
                 "OpenCode dotdir cache",
+                false,
             ),
             (
                 dot_dir.join("tmp"),
                 ScanCategory::Tmp,
                 "OpenCode 临时文件目录",
                 "OpenCode dotdir temporary files",
+                false,
             ),
         ] {
-            push_dir_item(
-                &mut items,
-                "opencode",
-                &dir,
-                category,
-                lang.tr(zh, en),
-                ItemStatus::Active,
-                false,
-                exempt_hours,
-                now_ms,
-                lang,
-            );
-        }
-
-        for win_root in [&win_roaming_dir, &win_local_dir] {
-            for (sub, category, zh, en) in [
-                (
-                    "snapshot",
-                    ScanCategory::Snapshot,
-                    "OpenCode Shadow Git 快照仓库",
-                    "OpenCode shadow Git snapshots",
-                ),
-                (
-                    "storage",
-                    ScanCategory::Cache,
-                    "OpenCode 本地存储缓存",
-                    "OpenCode local storage cache",
-                ),
-                (
-                    "cache",
-                    ScanCategory::Cache,
-                    "OpenCode 本地缓存目录",
-                    "OpenCode local cache",
-                ),
-                (
-                    "logs",
-                    ScanCategory::Log,
-                    "OpenCode 运行日志",
-                    "OpenCode runtime logs",
-                ),
-                (
-                    "log",
-                    ScanCategory::Log,
-                    "OpenCode 运行日志",
-                    "OpenCode application logs",
-                ),
-                (
-                    "tmp",
-                    ScanCategory::Tmp,
-                    "OpenCode 临时文件目录",
-                    "OpenCode temporary files",
-                ),
-            ] {
-                push_dir_item(
+            if subitems {
+                push_subitems_or_dir(
                     &mut items,
+                    &mut cache,
                     "opencode",
-                    &win_root.join(sub),
+                    &dir,
                     category,
                     lang.tr(zh, en),
                     ItemStatus::Active,
-                    true,
+                    false,
+                    exempt_hours,
+                    now_ms,
+                    lang,
+                );
+            } else {
+                push_dir_item_cached(
+                    &mut items,
+                    &mut cache,
+                    "opencode",
+                    &dir,
+                    category,
+                    lang.tr(zh, en),
+                    ItemStatus::Active,
+                    false,
                     exempt_hours,
                     now_ms,
                     lang,
@@ -149,12 +123,85 @@ impl AgentTarget for OpenCodeTarget {
             }
         }
 
-        let disk_usage_bytes = get_dir_size(&dot_dir)
-            + get_dir_size(&share_dir)
-            + get_dir_size(&config_dir)
-            + get_dir_size(&cache_dir)
-            + get_dir_size(&win_roaming_dir)
-            + get_dir_size(&win_local_dir);
+        for win_root in [&win_roaming_dir, &win_local_dir] {
+            for (sub, category, zh, en, subitems) in [
+                (
+                    "snapshot",
+                    ScanCategory::Snapshot,
+                    "OpenCode Shadow Git 快照仓库",
+                    "OpenCode shadow Git snapshots",
+                    true,
+                ),
+                (
+                    "storage",
+                    ScanCategory::Cache,
+                    "OpenCode 本地存储缓存",
+                    "OpenCode local storage cache",
+                    true,
+                ),
+                (
+                    "cache",
+                    ScanCategory::Cache,
+                    "OpenCode 本地缓存目录",
+                    "OpenCode local cache",
+                    false,
+                ),
+                (
+                    "logs",
+                    ScanCategory::Log,
+                    "OpenCode 运行日志",
+                    "OpenCode runtime logs",
+                    false,
+                ),
+                (
+                    "log",
+                    ScanCategory::Log,
+                    "OpenCode 运行日志",
+                    "OpenCode application logs",
+                    false,
+                ),
+                (
+                    "tmp",
+                    ScanCategory::Tmp,
+                    "OpenCode 临时文件目录",
+                    "OpenCode temporary files",
+                    false,
+                ),
+            ] {
+                if subitems {
+                    push_subitems_or_dir(
+                        &mut items,
+                        &mut cache,
+                        "opencode",
+                        &win_root.join(sub),
+                        category,
+                        lang.tr(zh, en),
+                        ItemStatus::Active,
+                        true,
+                        exempt_hours,
+                        now_ms,
+                        lang,
+                    );
+                } else {
+                    push_dir_item_cached(
+                        &mut items,
+                        &mut cache,
+                        "opencode",
+                        &win_root.join(sub),
+                        category,
+                        lang.tr(zh, en),
+                        ItemStatus::Active,
+                        true,
+                        exempt_hours,
+                        now_ms,
+                        lang,
+                    );
+                }
+            }
+        }
+
+        let items = deduplicate_nested_items(items);
+        let disk_usage_bytes = cache.total_usage_bytes(&usage_dirs);
         let total_bytes = items.iter().map(|i| i.size_bytes).sum();
 
         ScanResult {

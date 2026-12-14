@@ -261,18 +261,7 @@ fn parse_hours(spec: &str) -> Result<u64> {
 }
 
 fn format_bytes(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
-    let mut val = bytes as f64;
-    let mut idx = 0;
-    while val >= 1024.0 && idx < UNITS.len() - 1 {
-        val /= 1024.0;
-        idx += 1;
-    }
-    if idx == 0 {
-        format!("{bytes} B")
-    } else {
-        format!("{val:.1} {}", UNITS[idx])
-    }
+    cleaner_core::types::format_bytes(bytes)
 }
 
 fn parse_lang(spec: &str) -> Language {

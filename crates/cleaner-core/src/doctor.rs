@@ -1,5 +1,6 @@
 use crate::mcp_auditor::{
-    command_exists, extract_mcp_servers_from_value, infer_agent_from_path, known_config_paths,
+    command_exists_with_home, diagnose_stdio_mcp_dead_link, extract_mcp_servers_from_value,
+    extract_server_spec, infer_agent_from_path, known_config_paths, DeadMcpReason,
 };
 use crate::trash;
 use crate::types::{
@@ -35,7 +36,18 @@ fn healthy_report(path: &Path, agent: &str) -> DoctorReport {
     }
 }
 
-fn check_jsonc_config(path: &Path, agent: &str) -> DoctorReport {
+fn dead_mcp_message(name: &str, reason: &DeadMcpReason) -> String {
+    match reason {
+        DeadMcpReason::CommandNotFound(cmd) => {
+            format!("MCP server \"{name}\" command not found: {cmd}")
+        }
+        DeadMcpReason::MissingLocalTarget(target) => {
+            format!("MCP server \"{name}\" references missing local path: {target}")
+        }
+    }
+}
+
+fn check_jsonc_config(path: &Path, agent: &str, home_dir: &Path) -> DoctorReport {
     let Ok(raw) = fs::read_to_string(path) else {
         return healthy_report(path, agent);
     };
@@ -69,12 +81,14 @@ fn check_jsonc_config(path: &Path, agent: &str) -> DoctorReport {
     for srv in extract_mcp_servers_from_value(&parsed) {
         if srv.transport == McpTransport::Stdio {
             if let Some(cmd) = srv.command.as_deref() {
-                if !command_exists(cmd) {
+                if let Some(reason) =
+                    diagnose_stdio_mcp_dead_link(cmd, srv.args.as_deref(), Some(home_dir))
+                {
                     issues.push(DoctorIssue {
                         id: format!("{agent}:dead_mcp:{}", srv.name),
                         path: path_str.clone(),
                         severity: IssueSeverity::Warning,
-                        message: format!("MCP server \"{}\" command not found: {cmd}", srv.name),
+                        message: dead_mcp_message(&srv.name, &reason),
                         auto_fixable: true,
                         fix_target_key: Some(encode_path_key(CST_PATH_PREFIX, &srv.location_path)),
                     });
@@ -134,10 +148,19 @@ fn fix_jsonc_dead_servers(path: &Path, keys: &[String]) -> Result<usize> {
     Ok(fixed)
 }
 
+fn extract_toml_string_array(item: Option<&toml_edit::Item>) -> Option<Vec<String>> {
+    item.and_then(|v| v.as_array()).map(|arr| {
+        arr.iter()
+            .filter_map(|v| v.as_str().map(ToString::to_string))
+            .collect()
+    })
+}
+
 fn check_toml_server_table(
     servers: &dyn TableLike,
     prefix: &[&str],
     path_str: &str,
+    home_dir: &Path,
     issues: &mut Vec<DoctorIssue>,
 ) {
     for (name, val) in servers.iter() {
@@ -147,17 +170,36 @@ fn check_toml_server_table(
             .and_then(|v| v.as_str())
             .map(|s| s.trim().to_ascii_lowercase());
         let has_url = val.get("url").and_then(|v| v.as_str()).is_some();
-        let command = val.get("command").and_then(|c| c.as_str()).or_else(|| {
-            val.get("command")
-                .and_then(|c| c.as_array())
-                .and_then(|arr| arr.get(0))
-                .and_then(|v| v.as_str())
-        });
+        let (command, args) = if let Some(cmd_str) = val.get("command").and_then(|c| c.as_str()) {
+            (
+                Some(cmd_str.to_string()),
+                extract_toml_string_array(val.get("args")),
+            )
+        } else if let Some(arr) = val.get("command").and_then(|c| c.as_array()) {
+            let parts: Vec<String> = arr
+                .iter()
+                .filter_map(|v| v.as_str().map(ToString::to_string))
+                .collect();
+            if parts.is_empty() {
+                (None, extract_toml_string_array(val.get("args")))
+            } else {
+                let tail = if parts.len() > 1 {
+                    Some(parts[1..].to_vec())
+                } else {
+                    extract_toml_string_array(val.get("args"))
+                };
+                (Some(parts[0].clone()), tail)
+            }
+        } else {
+            (None, extract_toml_string_array(val.get("args")))
+        };
         let is_stdio = matches!(transport.as_deref(), Some("stdio") | Some("local"))
             || (transport.is_none() && !has_url && command.is_some());
         if is_stdio {
-            if let Some(cmd) = command {
-                if !command_exists(cmd) {
+            if let Some(cmd) = command.as_deref() {
+                if let Some(reason) =
+                    diagnose_stdio_mcp_dead_link(cmd, args.as_deref(), Some(home_dir))
+                {
                     let mut segments: Vec<String> =
                         prefix.iter().map(|s| (*s).to_string()).collect();
                     segments.push(name.to_string());
@@ -165,7 +207,7 @@ fn check_toml_server_table(
                         id: format!("codex:dead_mcp:{name}"),
                         path: path_str.to_string(),
                         severity: IssueSeverity::Warning,
-                        message: format!("MCP server \"{name}\" command not found: {cmd}"),
+                        message: dead_mcp_message(name, &reason),
                         auto_fixable: true,
                         fix_target_key: Some(encode_path_key(TOML_PATH_PREFIX, &segments)),
                     });
@@ -175,7 +217,7 @@ fn check_toml_server_table(
     }
 }
 
-fn check_codex_toml(path: &Path) -> DoctorReport {
+fn check_codex_toml(path: &Path, home_dir: &Path) -> DoctorReport {
     let Ok(raw) = fs::read_to_string(path) else {
         return healthy_report(path, "codex");
     };
@@ -201,14 +243,20 @@ fn check_codex_toml(path: &Path) -> DoctorReport {
 
     let mut issues = Vec::new();
     if let Some(servers) = doc.get("mcp_servers").and_then(|s| s.as_table_like()) {
-        check_toml_server_table(servers, &["mcp_servers"], &path_str, &mut issues);
+        check_toml_server_table(servers, &["mcp_servers"], &path_str, home_dir, &mut issues);
     }
     if let Some(servers) = doc
         .get("mcp")
         .and_then(|m| m.get("servers"))
         .and_then(|s| s.as_table_like())
     {
-        check_toml_server_table(servers, &["mcp", "servers"], &path_str, &mut issues);
+        check_toml_server_table(
+            servers,
+            &["mcp", "servers"],
+            &path_str,
+            home_dir,
+            &mut issues,
+        );
     }
 
     DoctorReport {
@@ -313,7 +361,7 @@ fn dsh_plugin_installed(config_path: &Path, plugin: &str) -> bool {
     false
 }
 
-fn check_dsh_yaml(path: &Path) -> DoctorReport {
+fn check_dsh_yaml(path: &Path, home_dir: &Path) -> DoctorReport {
     let Ok(raw) = fs::read_to_string(path) else {
         return healthy_report(path, "dsh");
     };
@@ -343,27 +391,27 @@ fn check_dsh_yaml(path: &Path) -> DoctorReport {
             let Some(obj) = cfg.as_object() else {
                 continue;
             };
-            let transport = obj
-                .get("transport")
-                .or_else(|| obj.get("type"))
-                .and_then(|v| v.as_str());
-            let has_url = obj.get("url").and_then(|v| v.as_str()).is_some();
-            let command = obj.get("command").and_then(|v| v.as_str());
-            if (transport == Some("stdio") || (!has_url && command.is_some()))
-                && command.is_some_and(|c| !command_exists(c))
-            {
-                let cmd = command.unwrap_or_default();
-                issues.push(DoctorIssue {
-                    id: format!("dsh:dead_mcp:{name}"),
-                    path: path_str.clone(),
-                    severity: IssueSeverity::Warning,
-                    message: format!("MCP server \"{name}\" command not found: {cmd}"),
-                    auto_fixable: true,
-                    fix_target_key: Some(name.clone()),
-                });
+            let (transport, command, args, _url) = extract_server_spec(obj);
+            if transport == McpTransport::Stdio {
+                if let Some(cmd) = command.as_deref() {
+                    if let Some(reason) =
+                        diagnose_stdio_mcp_dead_link(cmd, args.as_deref(), Some(home_dir))
+                    {
+                        issues.push(DoctorIssue {
+                            id: format!("dsh:dead_mcp:{name}"),
+                            path: path_str.clone(),
+                            severity: IssueSeverity::Warning,
+                            message: dead_mcp_message(name, &reason),
+                            auto_fixable: true,
+                            fix_target_key: Some(name.clone()),
+                        });
+                    }
+                }
             }
             if let Some(plugin) = obj.get("plugin").and_then(|v| v.as_str()) {
-                if !command_exists(plugin) && !dsh_plugin_installed(path, plugin) {
+                if !command_exists_with_home(plugin, Some(home_dir))
+                    && !dsh_plugin_installed(path, plugin)
+                {
                     issues.push(DoctorIssue {
                         id: format!("dsh:dead_plugin:{name}"),
                         path: path_str.clone(),
@@ -488,7 +536,7 @@ fn check_dsh_profiles(ctx: &CleanerContext) -> Vec<DoctorReport> {
     for (profile_name, profile_dir) in profile_dirs {
         let cordis_patch = profile_dir.join("cordis.patch.yml");
         if cordis_patch.is_file() {
-            reports.push(check_dsh_yaml(&cordis_patch));
+            reports.push(check_dsh_yaml(&cordis_patch, &ctx.home_dir));
         }
         let pkg_json = profile_dir.join("package.json");
         if pkg_json.is_file() {
@@ -665,20 +713,20 @@ pub fn run_all_doctors(ctx: &CleanerContext) -> Vec<DoctorReport> {
     .collect();
 
     let mut reports = vec![
-        check_jsonc_config(&claude_path, "claude"),
-        check_jsonc_config(&opencode_path, "opencode"),
-        check_codex_toml(&codex_path),
+        check_jsonc_config(&claude_path, "claude", &ctx.home_dir),
+        check_jsonc_config(&opencode_path, "opencode", &ctx.home_dir),
+        check_codex_toml(&codex_path, &ctx.home_dir),
     ];
 
     let profile_reports = check_dsh_profiles(ctx);
     if dsh_path.exists() {
-        reports.push(check_dsh_yaml(&dsh_path));
+        reports.push(check_dsh_yaml(&dsh_path, &ctx.home_dir));
         for r in profile_reports {
             seen.insert(PathBuf::from(&r.path));
             reports.push(r);
         }
     } else if profile_reports.is_empty() {
-        reports.push(check_dsh_yaml(&dsh_path));
+        reports.push(check_dsh_yaml(&dsh_path, &ctx.home_dir));
     } else {
         for r in profile_reports {
             seen.insert(PathBuf::from(&r.path));
@@ -693,7 +741,7 @@ pub fn run_all_doctors(ctx: &CleanerContext) -> Vec<DoctorReport> {
         let lower = path.to_string_lossy().to_ascii_lowercase();
         let agent = infer_agent_from_path(&path);
         if lower.ends_with(".json") || lower.ends_with(".jsonc") {
-            reports.push(check_jsonc_config(&path, &agent));
+            reports.push(check_jsonc_config(&path, &agent, &ctx.home_dir));
         }
     }
 

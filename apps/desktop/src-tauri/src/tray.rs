@@ -53,21 +53,7 @@ pub fn update_tray_menu(app: &AppHandle, lang: Language) {
 }
 
 pub fn format_compact_bytes(bytes: u64) -> String {
-    if bytes == 0 {
-        return "0 B".to_string();
-    }
-    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
-    let mut val = bytes as f64;
-    let mut idx = 0;
-    while val >= 1024.0 && idx < UNITS.len() - 1 {
-        val /= 1024.0;
-        idx += 1;
-    }
-    if idx == 0 {
-        format!("{bytes} B")
-    } else {
-        format!("{val:.1} {}", UNITS[idx])
-    }
+    cleaner_core::types::format_bytes(bytes)
 }
 
 pub fn update_tray_summary(app: &AppHandle, reclaimable_bytes: u64, orphan_mcp_count: usize) {

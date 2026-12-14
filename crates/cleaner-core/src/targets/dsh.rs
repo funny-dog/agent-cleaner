@@ -1,10 +1,10 @@
 use super::{
-    platform_cache_dirs, platform_log_dirs, platform_support_dirs, push_desktop_cache_dirs,
-    push_dir_item, AgentTarget,
+    deduplicate_nested_items, platform_cache_dirs, platform_log_dirs, platform_support_dirs,
+    push_desktop_cache_dirs_cached, push_dir_item_cached, push_subitems_or_dir, AgentTarget,
 };
 use crate::fs_safe::{
-    extract_external_mountpoint, get_dir_size, get_file_size, is_mountpoint_accessible,
-    safe_mtime_ms,
+    extract_external_mountpoint, get_file_size, is_mountpoint_accessible, safe_mtime_ms,
+    DirSizeCache,
 };
 use crate::recommendation::make_item;
 use crate::types::{CleanerContext, ItemStatus, Language, ScanCategory, ScanItem, ScanResult};
@@ -253,6 +253,7 @@ fn is_encoded_external_unmounted(dir_name: &str, known_paths: Option<&[String]>)
 fn scan_dsh_sessions(
     dsh_dir: &Path,
     items: &mut Vec<ScanItem>,
+    cache: &mut DirSizeCache,
     exempt_hours: u64,
     now_ms: u64,
     lang: Language,
@@ -346,9 +347,9 @@ fn scan_dsh_sessions(
                 )
             });
             if all_missing {
-                let size = get_dir_size(&ws_session_dir);
+                let size = cache.entry_size(&ws_session_dir);
                 if size > 0 {
-                    let mtime = safe_mtime_ms(&ws_session_dir, now_ms);
+                    let mtime = cache.effective_mtime_ms(&ws_session_dir, now_ms);
                     let missing_label = paths.join(", ");
                     let desc = match lang {
                         Language::Zh => {
@@ -382,11 +383,11 @@ fn scan_dsh_sessions(
                     }
                     let sess_name = sub.file_name().to_string_lossy().to_string();
                     if sess_name.starts_with("session-") && archived_ids.contains(&sess_name) {
-                        let size = get_dir_size(&sess_dir);
+                        let size = cache.entry_size(&sess_dir);
                         if size == 0 {
                             continue;
                         }
-                        let mtime = safe_mtime_ms(&sess_dir, now_ms);
+                        let mtime = cache.effective_mtime_ms(&sess_dir, now_ms);
                         let desc = match lang {
                             Language::Zh => format!("DSH 已归档历史会话: {sess_name}"),
                             Language::En => format!("DSH archived session: {sess_name}"),
@@ -421,9 +422,9 @@ fn scan_dsh_sessions(
             }
             let is_tmp_ws = dir_name == "--private-tmp--" || dir_name.starts_with("--private-tmp-");
             if is_tmp_ws || !any_active_session {
-                let size = get_dir_size(&ws_session_dir);
+                let size = cache.entry_size(&ws_session_dir);
                 if size > 0 {
-                    let mtime = safe_mtime_ms(&ws_session_dir, now_ms);
+                    let mtime = cache.effective_mtime_ms(&ws_session_dir, now_ms);
                     let desc = lang.tr(
                         "DSH 孤儿工作区会话（工作区已移除）",
                         "Orphan DSH workspace sessions (workspace removed)",
@@ -485,6 +486,10 @@ impl AgentTarget for DshTarget {
 
     fn scan(&self, ctx: &CleanerContext, exempt_hours: u64, lang: Language) -> ScanResult {
         let now_ms = ctx.now();
+        let usage_dirs = self.claimed_dirs(ctx);
+        let mut cache = DirSizeCache::new();
+        cache.index_roots(&usage_dirs);
+
         let dsh_dir = ctx.home_dir.join(".dsh");
         let profiles_dir = dsh_dir.join("profiles");
         let mut items: Vec<ScanItem> = Vec::new();
@@ -501,8 +506,9 @@ impl AgentTarget for DshTarget {
                     Language::Zh => format!("DSH 配置 \"{profile_name}\" 插件市场缓存"),
                     Language::En => format!("DSH profile \"{profile_name}\" marketplace cache"),
                 };
-                push_dir_item(
+                push_dir_item_cached(
                     &mut items,
+                    &mut cache,
                     "dsh",
                     &profile_dir.join(".dsh-market"),
                     ScanCategory::Cache,
@@ -556,8 +562,8 @@ impl AgentTarget for DshTarget {
                         continue;
                     }
                     let module_path = node_modules.join(&module_name);
-                    let size = get_dir_size(&module_path);
-                    let mtime = safe_mtime_ms(&module_path, now_ms);
+                    let size = cache.entry_size(&module_path);
+                    let mtime = cache.effective_mtime_ms(&module_path, now_ms);
                     let desc = match lang {
                         Language::Zh => format!(
                             "DSH 配置 \"{profile_name}\" 中未声明的残留包: {module_name} (可能是安装中断残留)"
@@ -582,7 +588,7 @@ impl AgentTarget for DshTarget {
             }
         }
 
-        scan_dsh_sessions(&dsh_dir, &mut items, exempt_hours, now_ms, lang);
+        scan_dsh_sessions(&dsh_dir, &mut items, &mut cache, exempt_hours, now_ms, lang);
 
         let updater_dir = ctx
             .home_dir
@@ -647,8 +653,9 @@ impl AgentTarget for DshTarget {
                     "DeepSeek Harness desktop runtime logs",
                 ),
             ] {
-                push_dir_item(
+                push_dir_item_cached(
                     &mut items,
+                    &mut cache,
                     "dsh",
                     &support_root.join(sub),
                     category,
@@ -664,13 +671,14 @@ impl AgentTarget for DshTarget {
 
         let dsh_logs_library = ctx.home_dir.join("Library/Logs/DeepSeek Harness");
 
-        for (dir, category, zh, en, status) in [
+        for (dir, category, zh, en, status, subitems) in [
             (
                 updater_dir.clone(),
                 ScanCategory::Updater,
                 "DeepSeek Harness 桌面端更新安装包缓存残留",
                 "DeepSeek Harness desktop auto-updater downloaded packages cache",
                 ItemStatus::Cold,
+                false,
             ),
             (
                 shipit_dir.clone(),
@@ -678,6 +686,7 @@ impl AgentTarget for DshTarget {
                 "DeepSeek Harness ShipIt 更新安装包残留",
                 "DeepSeek Harness ShipIt updater cache",
                 ItemStatus::Cold,
+                false,
             ),
             (
                 app_cache_dir.clone(),
@@ -685,6 +694,7 @@ impl AgentTarget for DshTarget {
                 "DeepSeek Harness macOS 应用缓存",
                 "DeepSeek Harness macOS Caches",
                 ItemStatus::Active,
+                false,
             ),
             (
                 dsh_dir.join("logs"),
@@ -692,6 +702,7 @@ impl AgentTarget for DshTarget {
                 "DeepSeek Harness 运行日志",
                 "DeepSeek Harness runtime logs",
                 ItemStatus::Active,
+                false,
             ),
             (
                 dsh_dir.join("cache"),
@@ -699,6 +710,7 @@ impl AgentTarget for DshTarget {
                 "DeepSeek Harness 临时缓存",
                 "DeepSeek Harness temporary cache",
                 ItemStatus::Active,
+                false,
             ),
             (
                 dsh_dir.join("backups"),
@@ -706,6 +718,7 @@ impl AgentTarget for DshTarget {
                 "DeepSeek Harness 历史配置备份",
                 "DeepSeek Harness configuration backups",
                 ItemStatus::Cold,
+                true,
             ),
             (
                 dsh_dir.join("storages/session_projcache"),
@@ -713,6 +726,7 @@ impl AgentTarget for DshTarget {
                 "DeepSeek Harness 会话项目索引缓存",
                 "DeepSeek Harness session project cache",
                 ItemStatus::Active,
+                false,
             ),
             (
                 dsh_dir.join("attachments"),
@@ -720,6 +734,7 @@ impl AgentTarget for DshTarget {
                 "DeepSeek Harness 历史会话附件缓存",
                 "DeepSeek Harness session attachments archive",
                 ItemStatus::Cold,
+                true,
             ),
             (
                 dsh_logs_library.clone(),
@@ -727,23 +742,40 @@ impl AgentTarget for DshTarget {
                 "DeepSeek Harness macOS 系统运行日志",
                 "DeepSeek Harness macOS Library logs",
                 ItemStatus::Active,
+                false,
             ),
         ] {
-            push_dir_item(
-                &mut items,
-                "dsh",
-                &dir,
-                category,
-                lang.tr(zh, en),
-                status,
-                true,
-                exempt_hours,
-                now_ms,
-                lang,
-            );
+            if subitems {
+                push_subitems_or_dir(
+                    &mut items,
+                    &mut cache,
+                    "dsh",
+                    &dir,
+                    category,
+                    lang.tr(zh, en),
+                    status,
+                    true,
+                    exempt_hours,
+                    now_ms,
+                    lang,
+                );
+            } else {
+                push_dir_item_cached(
+                    &mut items,
+                    &mut cache,
+                    "dsh",
+                    &dir,
+                    category,
+                    lang.tr(zh, en),
+                    status,
+                    true,
+                    exempt_hours,
+                    now_ms,
+                    lang,
+                );
+            }
         }
 
-        let mut extra_dirs = Vec::new();
         let builtin_handled: HashSet<PathBuf> = [
             app_support_desktop.clone(),
             app_support_bundle.clone(),
@@ -752,6 +784,7 @@ impl AgentTarget for DshTarget {
         ]
         .into_iter()
         .collect();
+        let mut extra_seen = HashSet::new();
         for app_name in [
             "@deepseek-ai/dsh-desktop",
             "com.deepseek.dsh",
@@ -759,9 +792,10 @@ impl AgentTarget for DshTarget {
             "dsh-desktop",
         ] {
             for dir in platform_support_dirs(ctx, app_name) {
-                if !builtin_handled.contains(&dir) && !extra_dirs.contains(&dir) {
-                    push_desktop_cache_dirs(
+                if !builtin_handled.contains(&dir) && extra_seen.insert(dir.clone()) {
+                    push_desktop_cache_dirs_cached(
                         &mut items,
+                        &mut cache,
                         "dsh",
                         &dir,
                         "DeepSeek Harness",
@@ -770,13 +804,13 @@ impl AgentTarget for DshTarget {
                         now_ms,
                         lang,
                     );
-                    extra_dirs.push(dir);
                 }
             }
             for dir in platform_cache_dirs(ctx, app_name) {
-                if !builtin_handled.contains(&dir) && !extra_dirs.contains(&dir) {
-                    push_dir_item(
+                if !builtin_handled.contains(&dir) && extra_seen.insert(dir.clone()) {
+                    push_dir_item_cached(
                         &mut items,
+                        &mut cache,
                         "dsh",
                         &dir,
                         ScanCategory::Cache,
@@ -790,13 +824,13 @@ impl AgentTarget for DshTarget {
                         now_ms,
                         lang,
                     );
-                    extra_dirs.push(dir);
                 }
             }
             for dir in platform_log_dirs(ctx, app_name) {
-                if !builtin_handled.contains(&dir) && !extra_dirs.contains(&dir) {
-                    push_dir_item(
+                if !builtin_handled.contains(&dir) && extra_seen.insert(dir.clone()) {
+                    push_dir_item_cached(
                         &mut items,
+                        &mut cache,
                         "dsh",
                         &dir,
                         ScanCategory::Log,
@@ -810,23 +844,12 @@ impl AgentTarget for DshTarget {
                         now_ms,
                         lang,
                     );
-                    extra_dirs.push(dir);
                 }
             }
         }
-        let extra_usage: u64 = extra_dirs.iter().map(|d| get_dir_size(d)).sum();
 
-        let disk_usage_bytes = get_dir_size(&dsh_dir)
-            + get_dir_size(
-                &ctx.home_dir
-                    .join("Library/Application Support/@deepseek-ai"),
-            )
-            + get_dir_size(&app_support_bundle)
-            + get_dir_size(&app_cache_dir)
-            + get_dir_size(&shipit_dir)
-            + get_dir_size(&updater_dir)
-            + get_dir_size(&dsh_logs_library)
-            + extra_usage;
+        let items = deduplicate_nested_items(items);
+        let disk_usage_bytes = cache.total_usage_bytes(&usage_dirs);
         let total_bytes = items.iter().map(|i| i.size_bytes).sum();
 
         ScanResult {

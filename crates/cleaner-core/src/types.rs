@@ -10,6 +10,21 @@ pub fn current_time_ms() -> u64 {
         .unwrap_or(0)
 }
 
+pub fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut val = bytes as f64;
+    let mut idx = 0;
+    while val >= 1024.0 && idx < UNITS.len() - 1 {
+        val /= 1024.0;
+        idx += 1;
+    }
+    if idx == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{val:.1} {}", UNITS[idx])
+    }
+}
+
 /// Runtime context allowing deterministic sandbox testing via custom `home_dir` and `now_ms`.
 #[derive(Debug, Clone)]
 pub struct CleanerContext {

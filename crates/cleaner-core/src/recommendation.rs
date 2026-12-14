@@ -1,6 +1,6 @@
 use crate::types::{CleanRecommendation, ItemStatus, Language, ScanCategory, ScanItem};
 
-pub const DEFAULT_EXEMPT_HOURS: u64 = 24;
+pub use crate::config::DEFAULT_EXEMPT_HOURS;
 
 pub fn evaluate_recommendation(
     category: &ScanCategory,

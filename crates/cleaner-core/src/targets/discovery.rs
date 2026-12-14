@@ -1,10 +1,11 @@
-use crate::fs_safe::{get_dir_size, safe_mtime_ms};
+use super::deduplicate_nested_items;
+use crate::fs_safe::DirSizeCache;
 use crate::recommendation::make_item;
 use crate::types::{
     CleanRecommendation, CleanerContext, ItemStatus, Language, ScanCategory, ScanItem, ScanResult,
 };
 use serde::Deserialize;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -84,6 +85,27 @@ pub fn custom_target_claimed_dirs(ctx: &CleanerContext) -> Vec<PathBuf> {
     dirs
 }
 
+pub fn custom_target_usage_roots_by_agent(ctx: &CleanerContext) -> HashMap<String, Vec<PathBuf>> {
+    let mut map: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    for spec in load_custom_targets(ctx) {
+        let id = spec.id.trim().to_ascii_lowercase();
+        if id.is_empty() {
+            continue;
+        }
+        let entry = map.entry(id).or_default();
+        if spec.usage_dirs.is_empty() {
+            for c in spec.cleanable {
+                entry.push(expand_tilde(ctx, &c.path));
+            }
+        } else {
+            for raw in spec.usage_dirs {
+                entry.push(expand_tilde(ctx, &raw));
+            }
+        }
+    }
+    map
+}
+
 pub fn custom_target_mcp_configs(ctx: &CleanerContext) -> Vec<PathBuf> {
     load_custom_targets(ctx)
         .into_iter()
@@ -135,16 +157,19 @@ pub fn scan_custom_targets(
             continue;
         }
 
+        let mut cache = DirSizeCache::new();
+        cache.index_roots(&usage_dirs);
+
         let mut items = Vec::new();
         for (dir, cat, desc) in &cleanable_paths {
             if !dir.exists() {
                 continue;
             }
-            let size = get_dir_size(dir);
+            let size = cache.entry_size(dir);
             if size == 0 {
                 continue;
             }
-            let mtime = safe_mtime_ms(dir, now_ms);
+            let mtime = cache.effective_mtime_ms(dir, now_ms);
             items.push(make_item(
                 &id,
                 cat.clone(),
@@ -159,10 +184,11 @@ pub fn scan_custom_targets(
             ));
         }
 
+        let items = deduplicate_nested_items(items);
         let disk_usage_bytes: u64 = if usage_dirs.is_empty() {
             items.iter().map(|i| i.size_bytes).sum()
         } else {
-            usage_dirs.iter().map(|d| get_dir_size(d)).sum()
+            cache.total_usage_bytes(&usage_dirs)
         };
         let total_bytes: u64 = items.iter().map(|i| i.size_bytes).sum();
 
@@ -580,6 +606,7 @@ fn collect_safe_cleanable_subdirs(
 
 #[allow(clippy::too_many_arguments)]
 fn make_heuristic_item(
+    cache: &mut DirSizeCache,
     agent: &str,
     category: ScanCategory,
     path: &Path,
@@ -589,11 +616,11 @@ fn make_heuristic_item(
     now_ms: u64,
     lang: Language,
 ) -> Option<ScanItem> {
-    let size_bytes = get_dir_size(path);
+    let size_bytes = cache.entry_size(path);
     if size_bytes == 0 {
         return None;
     }
-    let mtime_ms = safe_mtime_ms(path, now_ms);
+    let mtime_ms = cache.effective_mtime_ms(path, now_ms);
     let desc = match lang {
         Language::Zh => format!("{agent} {zh_kind}"),
         Language::En => format!("{agent} {en_kind}"),
@@ -770,7 +797,7 @@ pub fn discover_unknown_agent_results(
         }
     }
 
-    let mut grouped: BTreeMap<String, (Vec<PathBuf>, Vec<ScanItem>)> = BTreeMap::new();
+    let mut grouped: BTreeMap<String, Vec<(PathBuf, DiscoveryRootKind)>> = BTreeMap::new();
 
     for (agent_id, root_dir, root_kind) in candidates {
         if let Some(filter) = agent_filter {
@@ -778,90 +805,102 @@ pub fn discover_unknown_agent_results(
                 continue;
             }
         }
-
-        let entry = grouped.entry(agent_id.clone()).or_default();
-        entry.0.push(root_dir.clone());
-
-        match root_kind {
-            DiscoveryRootKind::CacheRoot => {
-                let dir_name = root_dir
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_default();
-                let (cat, zh, en) = if dir_name.to_ascii_lowercase().contains("updater")
-                    || dir_name.to_ascii_lowercase().contains("shipit")
-                {
-                    (
-                        ScanCategory::Updater,
-                        "自动发现更新器缓存",
-                        "auto-discovered updater cache",
-                    )
-                } else {
-                    (
-                        ScanCategory::Cache,
-                        "自动发现系统应用缓存",
-                        "auto-discovered application cache",
-                    )
-                };
-                if let Some(item) = make_heuristic_item(
-                    &agent_id,
-                    cat,
-                    &root_dir,
-                    zh,
-                    en,
-                    exempt_hours,
-                    now_ms,
-                    lang,
-                ) {
-                    entry.1.push(item);
-                }
-            }
-            DiscoveryRootKind::LogRoot => {
-                if let Some(item) = make_heuristic_item(
-                    &agent_id,
-                    ScanCategory::Log,
-                    &root_dir,
-                    "自动发现系统运行日志",
-                    "auto-discovered macOS Library logs",
-                    exempt_hours,
-                    now_ms,
-                    lang,
-                ) {
-                    entry.1.push(item);
-                }
-            }
-            DiscoveryRootKind::Standard => {
-                let mut subdirs = Vec::new();
-                collect_safe_cleanable_subdirs(&root_dir, 0, &mut subdirs);
-                for (sub, cat, zh, en) in subdirs {
-                    if let Some(item) = make_heuristic_item(
-                        &agent_id,
-                        cat,
-                        &sub,
-                        zh,
-                        en,
-                        exempt_hours,
-                        now_ms,
-                        lang,
-                    ) {
-                        entry.1.push(item);
-                    }
-                }
-            }
-        }
+        grouped
+            .entry(agent_id)
+            .or_default()
+            .push((root_dir, root_kind));
     }
 
     grouped
         .into_iter()
-        .filter_map(|(agent, (roots, items))| {
+        .filter_map(|(agent_id, root_entries)| {
+            let roots: Vec<PathBuf> = root_entries.iter().map(|(r, _)| r.clone()).collect();
+            let mut cache = DirSizeCache::new();
+            cache.index_roots(&roots);
+
+            let mut items: Vec<ScanItem> = Vec::new();
+            for (root_dir, root_kind) in root_entries {
+                match root_kind {
+                    DiscoveryRootKind::CacheRoot => {
+                        let dir_name = root_dir
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                        let (cat, zh, en) = if dir_name.to_ascii_lowercase().contains("updater")
+                            || dir_name.to_ascii_lowercase().contains("shipit")
+                        {
+                            (
+                                ScanCategory::Updater,
+                                "自动发现更新器缓存",
+                                "auto-discovered updater cache",
+                            )
+                        } else {
+                            (
+                                ScanCategory::Cache,
+                                "自动发现系统应用缓存",
+                                "auto-discovered application cache",
+                            )
+                        };
+                        if let Some(item) = make_heuristic_item(
+                            &mut cache,
+                            &agent_id,
+                            cat,
+                            &root_dir,
+                            zh,
+                            en,
+                            exempt_hours,
+                            now_ms,
+                            lang,
+                        ) {
+                            items.push(item);
+                        }
+                    }
+                    DiscoveryRootKind::LogRoot => {
+                        if let Some(item) = make_heuristic_item(
+                            &mut cache,
+                            &agent_id,
+                            ScanCategory::Log,
+                            &root_dir,
+                            "自动发现系统运行日志",
+                            "auto-discovered macOS Library logs",
+                            exempt_hours,
+                            now_ms,
+                            lang,
+                        ) {
+                            items.push(item);
+                        }
+                    }
+                    DiscoveryRootKind::Standard => {
+                        let mut subdirs = Vec::new();
+                        collect_safe_cleanable_subdirs(&root_dir, 0, &mut subdirs);
+                        for (sub, cat, zh, en) in subdirs {
+                            if let Some(item) = make_heuristic_item(
+                                &mut cache,
+                                &agent_id,
+                                cat,
+                                &sub,
+                                zh,
+                                en,
+                                exempt_hours,
+                                now_ms,
+                                lang,
+                            ) {
+                                items.push(item);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let items = deduplicate_nested_items(items);
             // Only surface unknown agents when there is actually something cleanable.
             if items.is_empty() {
                 return None;
             }
-            let disk_usage_bytes = roots.iter().map(|d| get_dir_size(d)).sum();
+            let disk_usage_bytes = cache.total_usage_bytes(&roots);
             let total_bytes = items.iter().map(|i| i.size_bytes).sum();
             Some(ScanResult {
-                agent,
+                agent: agent_id,
                 items,
                 total_bytes,
                 disk_usage_bytes,

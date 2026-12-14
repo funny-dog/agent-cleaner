@@ -1,13 +1,26 @@
 use super::{
-    platform_cache_dirs, platform_log_dirs, platform_support_dirs, push_dir_item, AgentTarget,
-    DESKTOP_CACHE_SUBDIRS,
+    deduplicate_nested_items, platform_cache_dirs, platform_log_dirs, platform_support_dirs,
+    push_dir_item_cached, push_subitems_or_dir, AgentTarget, DESKTOP_CACHE_SUBDIRS,
 };
-use crate::fs_safe::get_dir_size;
+use crate::fs_safe::DirSizeCache;
 use crate::types::{CleanerContext, ItemStatus, Language, ScanCategory, ScanItem, ScanResult};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-type CleanableEntry = (PathBuf, ScanCategory, String, String, ItemStatus);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScanGranularity {
+    Directory,
+    SubItems,
+}
+
+type CleanableEntry = (
+    PathBuf,
+    ScanCategory,
+    String,
+    String,
+    ItemStatus,
+    ScanGranularity,
+);
 
 /// Shared Electron/Tauri desktop cache subdirs under `Library/Application Support/<App>`.
 fn push_desktop_caches(
@@ -23,6 +36,7 @@ fn push_desktop_caches(
             format!("{zh_app} {zh_kind}"),
             format!("{en_app} {en_kind}"),
             ItemStatus::Active,
+            ScanGranularity::Directory,
         ));
     }
 }
@@ -68,10 +82,35 @@ fn entry(
     en: impl Into<String>,
     status: ItemStatus,
 ) -> CleanableEntry {
-    (path, category, zh.into(), en.into(), status)
+    (
+        path,
+        category,
+        zh.into(),
+        en.into(),
+        status,
+        ScanGranularity::Directory,
+    )
 }
 
-/// Declarative table-driven scanner for ecosystem AI agents.
+fn subitems_entry(
+    path: PathBuf,
+    category: ScanCategory,
+    zh: impl Into<String>,
+    en: impl Into<String>,
+    status: ItemStatus,
+) -> CleanableEntry {
+    (
+        path,
+        category,
+        zh.into(),
+        en.into(),
+        status,
+        ScanGranularity::SubItems,
+    )
+}
+
+/// Declarative table-driven scanner for ecosystem AI agents (single-pass size indexing,
+/// nested path deduplication, and sub-item level scanning for high-frequency bloated dirs).
 fn scan_table(
     agent: &str,
     usage_dirs: &[PathBuf],
@@ -92,32 +131,47 @@ fn scan_table(
         };
     }
 
+    let mut cache = DirSizeCache::new();
+    cache.index_roots(usage_dirs);
+
     let mut seen_cleanable = HashSet::new();
     let mut items: Vec<ScanItem> = Vec::new();
-    for (dir, category, zh, en, status) in cleanable_dirs {
+    for (dir, category, zh, en, status, granularity) in cleanable_dirs {
         if !seen_cleanable.insert(dir.clone()) {
             continue;
         }
-        push_dir_item(
-            &mut items,
-            agent,
-            dir,
-            category.clone(),
-            lang.tr(zh, en),
-            status.clone(),
-            true,
-            exempt_hours,
-            now_ms,
-            lang,
-        );
+        match granularity {
+            ScanGranularity::SubItems => push_subitems_or_dir(
+                &mut items,
+                &mut cache,
+                agent,
+                dir,
+                category.clone(),
+                lang.tr(zh, en),
+                status.clone(),
+                true,
+                exempt_hours,
+                now_ms,
+                lang,
+            ),
+            ScanGranularity::Directory => push_dir_item_cached(
+                &mut items,
+                &mut cache,
+                agent,
+                dir,
+                category.clone(),
+                lang.tr(zh, en),
+                status.clone(),
+                true,
+                exempt_hours,
+                now_ms,
+                lang,
+            ),
+        }
     }
 
-    let mut seen_usage = HashSet::new();
-    let disk_usage_bytes = usage_dirs
-        .iter()
-        .filter(|d| seen_usage.insert((*d).clone()))
-        .map(|d| get_dir_size(d))
-        .sum();
+    let items = deduplicate_nested_items(items);
+    let disk_usage_bytes = cache.total_usage_bytes(usage_dirs);
     let total_bytes = items.iter().map(|i| i.size_bytes).sum();
 
     ScanResult {
@@ -189,7 +243,7 @@ impl EcosystemTarget for GeminiTarget {
                 "Gemini / Antigravity scratch & temp files",
                 ItemStatus::Active,
             ),
-            entry(
+            subitems_entry(
                 gemini.join("tasks"),
                 ScanCategory::Archive,
                 "Antigravity 后台任务与历史会话归档",
@@ -258,21 +312,21 @@ impl EcosystemTarget for GeminiTarget {
                 format!("{en_prefix} runtime logs"),
                 ItemStatus::Active,
             ));
-            cleanable.push(entry(
+            cleanable.push(subitems_entry(
                 root.join("scratch"),
                 ScanCategory::Tmp,
                 format!("{zh_prefix} 临时工作区文件"),
                 format!("{en_prefix} scratch files"),
                 ItemStatus::Active,
             ));
-            cleanable.push(entry(
+            cleanable.push(subitems_entry(
                 root.join("brain"),
                 ScanCategory::Archive,
                 format!("{zh_prefix} 历史 Brain 与产物归档"),
                 format!("{en_prefix} historical brain & artifact archive"),
                 ItemStatus::Cold,
             ));
-            cleanable.push(entry(
+            cleanable.push(subitems_entry(
                 root.join("conversations"),
                 ScanCategory::Archive,
                 format!("{zh_prefix} 历史会话数据库归档"),
@@ -420,58 +474,78 @@ impl EcosystemTarget for WorkbuddyTarget {
         ];
 
         for (root, label) in [(&wb, "WorkBuddy"), (&wb_ai, "WorkBuddy AI")] {
-            for (sub, cat, zh_kind, en_kind) in [
+            for (sub, cat, zh_kind, en_kind, granularity) in [
                 (
                     "traces",
                     ScanCategory::Log,
                     "遥测与执行追踪日志",
                     "telemetry & execution traces",
+                    ScanGranularity::Directory,
                 ),
                 (
                     "logs",
                     ScanCategory::Log,
                     "应用运行日志",
                     "runtime application logs",
+                    ScanGranularity::Directory,
                 ),
-                ("audit-log", ScanCategory::Log, "审计日志", "audit logs"),
-                ("cache", ScanCategory::Cache, "常规缓存", "general cache"),
+                (
+                    "audit-log",
+                    ScanCategory::Log,
+                    "审计日志",
+                    "audit logs",
+                    ScanGranularity::Directory,
+                ),
+                (
+                    "cache",
+                    ScanCategory::Cache,
+                    "常规缓存",
+                    "general cache",
+                    ScanGranularity::Directory,
+                ),
                 (
                     "tmp",
                     ScanCategory::Tmp,
                     "临时工作目录",
                     "temporary working directory",
+                    ScanGranularity::Directory,
                 ),
                 (
                     "clipboard-images",
                     ScanCategory::Cache,
                     "剪贴板图片缓存",
                     "clipboard image cache",
+                    ScanGranularity::SubItems,
                 ),
                 (
                     "file-history",
                     ScanCategory::Cache,
                     "编辑器文件历史缓存",
                     "editor file history cache",
+                    ScanGranularity::SubItems,
                 ),
                 (
                     "file-tree-manifests",
                     ScanCategory::Cache,
                     "工作区目录树清单缓存",
                     "workspace tree manifest cache",
+                    ScanGranularity::Directory,
                 ),
                 (
                     "connectors-marketplace",
                     ScanCategory::Cache,
                     "市场扩展目录缓存",
                     "marketplace cached catalogs",
+                    ScanGranularity::Directory,
                 ),
             ] {
-                cleanable.push(entry(
+                cleanable.push((
                     root.join(sub),
                     cat,
                     format!("{label} {zh_kind}"),
                     format!("{label} {en_kind}"),
                     ItemStatus::Active,
+                    granularity,
                 ));
             }
         }
@@ -599,39 +673,50 @@ impl EcosystemTarget for QoderTarget {
             (&qoder_cn, "Qoder CN"),
             (&qoder_cli, "Qoder CLI"),
         ] {
-            for (sub, cat, zh_kind, en_kind) in [
+            for (sub, cat, zh_kind, en_kind, granularity) in [
                 (
                     "logs",
                     ScanCategory::Log,
                     "应用运行日志",
                     "application logs",
+                    ScanGranularity::Directory,
                 ),
                 (
                     "tmp",
                     ScanCategory::Tmp,
                     "临时碎片文件",
                     "scratch temporary files",
+                    ScanGranularity::Directory,
                 ),
-                ("cache", ScanCategory::Cache, "运行时缓存", "runtime cache"),
+                (
+                    "cache",
+                    ScanCategory::Cache,
+                    "运行时缓存",
+                    "runtime cache",
+                    ScanGranularity::Directory,
+                ),
                 (
                     "shell-snapshots",
                     ScanCategory::Cache,
                     "终端快照缓存",
                     "terminal snapshots",
+                    ScanGranularity::SubItems,
                 ),
                 (
                     "file-history",
                     ScanCategory::Cache,
                     "本地文件修改历史缓存",
                     "local file history",
+                    ScanGranularity::SubItems,
                 ),
             ] {
-                cleanable.push(entry(
+                cleanable.push((
                     root.join(sub),
                     cat,
                     format!("{label} {zh_kind}"),
                     format!("{label} {en_kind}"),
                     ItemStatus::Active,
+                    granularity,
                 ));
             }
         }
@@ -697,7 +782,7 @@ impl EcosystemTarget for KimiTarget {
                 "Kimi telemetry logs",
                 ItemStatus::Active,
             ),
-            entry(
+            subitems_entry(
                 kimi.join("sessions"),
                 ScanCategory::Archive,
                 "Kimi 历史 CLI 会话归档",
@@ -721,13 +806,14 @@ impl EcosystemTarget for KimiTarget {
         ];
 
         for (root, label) in [(&kimi_code, "Kimi Code"), (&kimi_work, "Kimi Work")] {
-            for (sub, cat, zh_kind, en_kind, status) in [
+            for (sub, cat, zh_kind, en_kind, status, granularity) in [
                 (
                     "logs",
                     ScanCategory::Log,
                     "运行日志",
                     "runtime logs",
                     ItemStatus::Active,
+                    ScanGranularity::Directory,
                 ),
                 (
                     "cache",
@@ -735,6 +821,7 @@ impl EcosystemTarget for KimiTarget {
                     "本地缓存",
                     "local cache",
                     ItemStatus::Active,
+                    ScanGranularity::Directory,
                 ),
                 (
                     "tmp",
@@ -742,6 +829,7 @@ impl EcosystemTarget for KimiTarget {
                     "临时文件",
                     "temporary files",
                     ItemStatus::Active,
+                    ScanGranularity::Directory,
                 ),
                 (
                     "sessions",
@@ -749,6 +837,7 @@ impl EcosystemTarget for KimiTarget {
                     "历史会话归档",
                     "historical sessions archive",
                     ItemStatus::Cold,
+                    ScanGranularity::SubItems,
                 ),
                 (
                     "search-index",
@@ -756,6 +845,7 @@ impl EcosystemTarget for KimiTarget {
                     "代码搜索索引缓存",
                     "code search index cache",
                     ItemStatus::Active,
+                    ScanGranularity::Directory,
                 ),
                 (
                     "updates",
@@ -763,14 +853,16 @@ impl EcosystemTarget for KimiTarget {
                     "自动更新缓存",
                     "updater cache",
                     ItemStatus::Cold,
+                    ScanGranularity::Directory,
                 ),
             ] {
-                cleanable.push(entry(
+                cleanable.push((
                     root.join(sub),
                     cat,
                     format!("{label} {zh_kind}"),
                     format!("{label} {en_kind}"),
                     status,
+                    granularity,
                 ));
             }
         }
@@ -943,14 +1035,14 @@ impl EcosystemTarget for CursorTarget {
         let cursor = ctx.home_dir.join(".cursor");
         let cursor_support = ctx.home_dir.join("Library/Application Support/Cursor");
         let mut cleanable = vec![
-            entry(
+            subitems_entry(
                 cursor.join("ai-tracking"),
                 ScanCategory::Log,
                 "Cursor 本地 AI 追踪日志",
                 "Cursor local AI tracking logs",
                 ItemStatus::Active,
             ),
-            entry(
+            subitems_entry(
                 cursor.join("projects"),
                 ScanCategory::Cache,
                 "Cursor 项目级 Agent 缓存",
@@ -1164,7 +1256,7 @@ impl EcosystemTarget for ZCodeTarget {
                 "ZCode temporary directory",
                 ItemStatus::Active,
             ),
-            entry(
+            subitems_entry(
                 zcode.join("backup"),
                 ScanCategory::Backup,
                 "ZCode 历史备份目录",
@@ -1213,14 +1305,14 @@ impl EcosystemTarget for ZCodeTarget {
                 "ZCode CLI runtime logs (logs)",
                 ItemStatus::Active,
             ),
-            entry(
+            subitems_entry(
                 cli.join("rollout"),
                 ScanCategory::Log,
                 "ZCode CLI 会话滚动日志",
                 "ZCode CLI rollout session logs",
                 ItemStatus::Active,
             ),
-            entry(
+            subitems_entry(
                 cli.join("artifacts"),
                 ScanCategory::Cache,
                 "ZCode CLI 产物缓存",

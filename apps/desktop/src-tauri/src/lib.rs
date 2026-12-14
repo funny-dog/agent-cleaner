@@ -56,6 +56,11 @@ pub fn run() {
     }
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            if !args.iter().any(|a| a == "--tray") {
+                let _ = tray::open_dashboard_window(app);
+            }
+        }))
         .plugin(tauri_plugin_notification::init())
         .manage(commands::OverviewCache::default())
         .manage(commands::ScanProgressState::default())

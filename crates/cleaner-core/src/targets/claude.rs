@@ -1,15 +1,14 @@
 use super::{
-    platform_cache_dirs, platform_log_dirs, platform_support_dirs, push_desktop_cache_dirs,
-    push_dir_item, AgentTarget,
+    deduplicate_nested_items, platform_cache_dirs, platform_log_dirs, platform_support_dirs,
+    push_desktop_cache_dirs_cached, push_dir_item_cached, push_subitems_or_dir, AgentTarget,
 };
 use crate::fs_safe::{
-    extract_external_mountpoint, get_dir_size, get_file_size, is_mountpoint_accessible,
-    safe_mtime_ms,
+    extract_external_mountpoint, get_file_size, is_mountpoint_accessible, safe_mtime_ms,
+    DirSizeCache,
 };
 use crate::recommendation::make_item;
 use crate::types::{CleanerContext, ItemStatus, Language, ScanCategory, ScanItem, ScanResult};
 use std::cmp::Ordering;
-use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -37,6 +36,7 @@ fn scan_old_claude_code_versions(
     variant_dir: &Path,
     variant_name: &str,
     items: &mut Vec<ScanItem>,
+    cache: &mut DirSizeCache,
     exempt_hours: u64,
     now_ms: u64,
     lang: Language,
@@ -56,7 +56,7 @@ fn scan_old_claude_code_versions(
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().to_string();
         let semver = parse_semver_parts(&name);
-        let mtime = safe_mtime_ms(&path, now_ms);
+        let mtime = cache.effective_mtime_ms(&path, now_ms);
         versions.push((path, name, semver, mtime));
     }
     if versions.len() <= 1 {
@@ -73,7 +73,7 @@ fn scan_old_claude_code_versions(
 
     // Keep the newest version (last element); mark all older versions as redundant updater artifacts.
     for (old_path, ver_name, _, mtime) in &versions[..versions.len() - 1] {
-        let size = get_dir_size(old_path);
+        let size = cache.entry_size(old_path);
         if size == 0 {
             continue;
         }
@@ -139,6 +139,7 @@ impl AgentTarget for ClaudeTarget {
         let logs = ctx.home_dir.join("Library/Logs");
         let mut dirs = vec![
             ctx.home_dir.join(".claude"),
+            ctx.home_dir.join(".claude.json.backup"),
             ctx.home_dir.join(".claude-cage"),
             ctx.home_dir.join(".claude-cage-downloads"),
             app_support.join("Claude"),
@@ -185,6 +186,10 @@ impl AgentTarget for ClaudeTarget {
 
     fn scan(&self, ctx: &CleanerContext, exempt_hours: u64, lang: Language) -> ScanResult {
         let now_ms = ctx.now();
+        let usage_dirs = self.claimed_dirs(ctx);
+        let mut cache = DirSizeCache::new();
+        cache.index_roots(&usage_dirs);
+
         let claude_dir = ctx.home_dir.join(".claude");
         let projects_dir = claude_dir.join("projects");
         let mut items: Vec<ScanItem> = Vec::new();
@@ -197,6 +202,7 @@ impl AgentTarget for ClaudeTarget {
                 }
 
                 let mut latest_jsonl: Option<(std::path::PathBuf, u64)> = None;
+                let mut bloated_files: Vec<(PathBuf, u64, u64)> = Vec::new();
                 if let Ok(files) = fs::read_dir(&session_dir) {
                     for f in files.flatten() {
                         let p = f.path();
@@ -207,23 +213,7 @@ impl AgentTarget for ClaudeTarget {
                         let mtime = safe_mtime_ms(&p, now_ms);
 
                         if size > BLOATED_JSONL_THRESHOLD {
-                            let mb = size as f64 / (1024.0 * 1024.0);
-                            let desc = match lang {
-                                Language::Zh => format!("Claude 膨胀 JSONL 会话文件 ({mb:.1} MB)"),
-                                Language::En => format!("Bloated JSONL session file ({mb:.1} MB)"),
-                            };
-                            items.push(make_item(
-                                "claude",
-                                ScanCategory::BloatedJsonl,
-                                p.to_string_lossy().to_string(),
-                                size,
-                                mtime,
-                                desc,
-                                ItemStatus::Active,
-                                exempt_hours,
-                                now_ms,
-                                lang,
-                            ));
+                            bloated_files.push((p.clone(), size, mtime));
                         }
 
                         if latest_jsonl.as_ref().is_none_or(|(_, lm)| mtime > *lm) {
@@ -232,11 +222,13 @@ impl AgentTarget for ClaudeTarget {
                     }
                 }
 
+                let mut is_orphan_session = false;
                 if let Some((latest_path, _)) = latest_jsonl {
                     if let Some(cwd) = extract_cwd_from_jsonl(&latest_path, 30) {
                         if resolve_cwd_status(Path::new(&cwd)) == ItemStatus::Orphan {
-                            let dir_size = get_dir_size(&session_dir);
-                            let dir_mtime = safe_mtime_ms(&session_dir, now_ms);
+                            is_orphan_session = true;
+                            let dir_size = cache.entry_size(&session_dir);
+                            let dir_mtime = cache.effective_mtime_ms(&session_dir, now_ms);
                             let desc = match lang {
                                 Language::Zh => {
                                     format!("Claude 孤儿会话 — 原项目目录已不存在: {cwd}")
@@ -260,47 +252,92 @@ impl AgentTarget for ClaudeTarget {
                         }
                     }
                 }
+
+                // Only emit per-file bloated JSONL items when the parent session dir wasn't already
+                // emitted as an OrphanSession (avoids nested double-counting and move conflicts).
+                if !is_orphan_session {
+                    for (p, size, mtime) in bloated_files {
+                        let mb = size as f64 / (1024.0 * 1024.0);
+                        let desc = match lang {
+                            Language::Zh => format!("Claude 膨胀 JSONL 会话文件 ({mb:.1} MB)"),
+                            Language::En => format!("Bloated JSONL session file ({mb:.1} MB)"),
+                        };
+                        items.push(make_item(
+                            "claude",
+                            ScanCategory::BloatedJsonl,
+                            p.to_string_lossy().to_string(),
+                            size,
+                            mtime,
+                            desc,
+                            ItemStatus::Active,
+                            exempt_hours,
+                            now_ms,
+                            lang,
+                        ));
+                    }
+                }
             }
         }
 
-        for (subdir, category, zh, en) in [
+        for (subdir, category, zh, en, subitems) in [
             (
                 "file-history",
                 ScanCategory::Cache,
                 "Claude 文件修改历史缓存",
                 "Claude file-history cache",
+                true,
             ),
             (
                 "shell-snapshots",
                 ScanCategory::Cache,
                 "Claude 终端快照缓存",
                 "Claude shell snapshots cache",
+                true,
             ),
             (
                 "debug",
                 ScanCategory::Log,
                 "Claude 调试日志",
                 "Claude debug logs",
+                false,
             ),
             (
                 "paste-cache",
                 ScanCategory::Cache,
                 "Claude 剪贴板粘贴缓存",
                 "Claude paste cache",
+                false,
             ),
         ] {
-            push_dir_item(
-                &mut items,
-                "claude",
-                &claude_dir.join(subdir),
-                category,
-                lang.tr(zh, en),
-                ItemStatus::Active,
-                false,
-                exempt_hours,
-                now_ms,
-                lang,
-            );
+            if subitems {
+                push_subitems_or_dir(
+                    &mut items,
+                    &mut cache,
+                    "claude",
+                    &claude_dir.join(subdir),
+                    category,
+                    lang.tr(zh, en),
+                    ItemStatus::Active,
+                    false,
+                    exempt_hours,
+                    now_ms,
+                    lang,
+                );
+            } else {
+                push_dir_item_cached(
+                    &mut items,
+                    &mut cache,
+                    "claude",
+                    &claude_dir.join(subdir),
+                    category,
+                    lang.tr(zh, en),
+                    ItemStatus::Active,
+                    false,
+                    exempt_hours,
+                    now_ms,
+                    lang,
+                );
+            }
         }
 
         let app_support = ctx.home_dir.join("Library/Application Support");
@@ -318,8 +355,9 @@ impl AgentTarget for ClaudeTarget {
         let mut extra_support_dirs = Vec::new();
         for variant in extra_claude_dirs {
             for variant_dir in platform_support_dirs(ctx, variant) {
-                push_desktop_cache_dirs(
+                push_desktop_cache_dirs_cached(
                     &mut items,
+                    &mut cache,
                     "claude",
                     &variant_dir,
                     variant,
@@ -332,6 +370,7 @@ impl AgentTarget for ClaudeTarget {
                     &variant_dir,
                     variant,
                     &mut items,
+                    &mut cache,
                     exempt_hours,
                     now_ms,
                     lang,
@@ -344,8 +383,9 @@ impl AgentTarget for ClaudeTarget {
             ctx.home_dir.join("AppData/Roaming/Claude"),
         ] {
             if !extra_support_dirs.contains(&win_dir) {
-                push_desktop_cache_dirs(
+                push_desktop_cache_dirs_cached(
                     &mut items,
+                    &mut cache,
                     "claude",
                     &win_dir,
                     "Claude",
@@ -376,8 +416,9 @@ impl AgentTarget for ClaudeTarget {
                     Language::Zh => format!("Claude Cage Lima 虚拟机磁盘镜像 ({name})"),
                     Language::En => format!("Claude Cage Lima VM disk image ({name})"),
                 };
-                push_dir_item(
+                push_dir_item_cached(
                     &mut items,
+                    &mut cache,
                     "claude",
                     &entry.path(),
                     ScanCategory::Snapshot,
@@ -500,8 +541,9 @@ impl AgentTarget for ClaudeTarget {
                 ItemStatus::Active,
             ),
         ] {
-            push_dir_item(
+            push_dir_item_cached(
                 &mut items,
+                &mut cache,
                 "claude",
                 &dir,
                 category,
@@ -514,17 +556,11 @@ impl AgentTarget for ClaudeTarget {
             );
         }
 
-        let mut seen_extra = HashSet::new();
-        let support_size: u64 = extra_support_dirs
-            .iter()
-            .filter(|d| seen_extra.insert((*d).clone()))
-            .map(|d| get_dir_size(d))
-            .sum();
-
         for cache_dir in platform_cache_dirs(ctx, "claude-cli-nodejs") {
             if cache_dir != ctx.home_dir.join("Library/Caches/claude-cli-nodejs") {
-                push_dir_item(
+                push_dir_item_cached(
                     &mut items,
+                    &mut cache,
                     "claude",
                     &cache_dir,
                     ScanCategory::Cache,
@@ -542,8 +578,9 @@ impl AgentTarget for ClaudeTarget {
         }
         for log_dir in platform_log_dirs(ctx, "Claude") {
             if log_dir != logs_claude {
-                push_dir_item(
+                push_dir_item_cached(
                     &mut items,
+                    &mut cache,
                     "claude",
                     &log_dir,
                     ScanCategory::Log,
@@ -560,17 +597,8 @@ impl AgentTarget for ClaudeTarget {
             }
         }
 
-        let disk_usage_bytes = get_dir_size(&claude_dir)
-            + support_size
-            + get_dir_size(&ctx.home_dir.join(".claude-cage"))
-            + get_dir_size(&cage_downloads)
-            + get_dir_size(
-                &ctx.home_dir
-                    .join("Library/Caches/io.github.lee-xeo.claude-cage"),
-            )
-            + get_dir_size(&logs_claude)
-            + get_dir_size(&logs_claude_3p);
-
+        let items = deduplicate_nested_items(items);
+        let disk_usage_bytes = cache.total_usage_bytes(&usage_dirs);
         let total_bytes = items.iter().map(|i| i.size_bytes).sum();
 
         ScanResult {

@@ -1,8 +1,10 @@
 use crate::config::{is_agent_ignored, is_path_ignored, load_config};
-use crate::targets::all_targets;
+use crate::fs_safe::DirSizeCache;
 use crate::targets::discovery::{
-    custom_target_claimed_dirs, discover_unknown_agent_results, scan_custom_targets,
+    custom_target_claimed_dirs, custom_target_usage_roots_by_agent, discover_unknown_agent_results,
+    scan_custom_targets,
 };
+use crate::targets::{all_targets, deduplicate_nested_items};
 use crate::trash;
 use crate::types::{
     CleanOptions, CleanRecommendation, CleanReport, CleanerContext, ScanItem, ScanOptions,
@@ -32,7 +34,13 @@ where
     let lang = options.lang.unwrap_or(cfg.lang);
     let targets = all_targets();
 
-    let mut claimed_dirs: Vec<PathBuf> = targets.iter().flat_map(|t| t.claimed_dirs(ctx)).collect();
+    let mut builtin_usage_roots: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    let mut claimed_dirs: Vec<PathBuf> = Vec::new();
+    for t in &targets {
+        let dirs = t.claimed_dirs(ctx);
+        claimed_dirs.extend(dirs.iter().cloned());
+        builtin_usage_roots.insert(t.id().to_string(), dirs);
+    }
     claimed_dirs.extend(custom_target_claimed_dirs(ctx));
 
     let has_explicit_filter = options.agent_filter.as_ref().is_some_and(|f| !f.is_empty());
@@ -109,24 +117,56 @@ where
 
     // Merge results with the same agent ID (e.g. custom rules augmenting an existing agent).
     let mut merged: HashMap<String, ScanResult> = HashMap::new();
+    let mut merged_agents: HashSet<String> = HashSet::new();
     for res in raw_results {
         if !has_explicit_filter && is_agent_ignored(&res.agent, &cfg.ignored_agents) {
             continue;
         }
+        let agent_id = res.agent.clone();
         merged
-            .entry(res.agent.clone())
+            .entry(agent_id.clone())
             .and_modify(|existing| {
+                merged_agents.insert(agent_id.clone());
                 let seen_ids: HashSet<String> =
                     existing.items.iter().map(|i| i.id.clone()).collect();
                 for item in &res.items {
                     if !seen_ids.contains(&item.id) {
-                        existing.total_bytes += item.size_bytes;
                         existing.items.push(item.clone());
                     }
                 }
-                existing.disk_usage_bytes += res.disk_usage_bytes;
+                let deduped = deduplicate_nested_items(std::mem::take(&mut existing.items));
+                existing.total_bytes = deduped.iter().map(|i| i.size_bytes).sum();
+                existing.items = deduped;
+                existing.disk_usage_bytes = existing
+                    .disk_usage_bytes
+                    .saturating_add(res.disk_usage_bytes)
+                    .max(existing.total_bytes);
             })
             .or_insert(res);
+    }
+
+    // Recompute deduplicated disk_usage_bytes for any merged agents so overlapping built-in and
+    // custom usage_dirs / cleanable paths are never double-counted.
+    if !merged_agents.is_empty() {
+        let custom_usage_roots = custom_target_usage_roots_by_agent(ctx);
+        for agent_id in merged_agents {
+            if let Some(res) = merged.get_mut(&agent_id) {
+                let mut roots: Vec<PathBuf> = Vec::new();
+                if let Some(b) = builtin_usage_roots.get(&agent_id) {
+                    roots.extend(b.iter().cloned());
+                }
+                if let Some(c) = custom_usage_roots.get(&agent_id) {
+                    roots.extend(c.iter().cloned());
+                }
+                for item in &res.items {
+                    roots.push(PathBuf::from(&item.path));
+                }
+                if !roots.is_empty() {
+                    let mut cache = DirSizeCache::new();
+                    res.disk_usage_bytes = cache.total_usage_bytes(&roots).max(res.total_bytes);
+                }
+            }
+        }
     }
 
     let mut results: Vec<ScanResult> = merged.into_values().collect();

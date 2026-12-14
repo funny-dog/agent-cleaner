@@ -1,5 +1,5 @@
 use super::AgentTarget;
-use crate::fs_safe::{get_dir_size, get_file_size, safe_atime_ms, safe_mtime_ms};
+use crate::fs_safe::{safe_atime_ms, DirSizeCache};
 use crate::recommendation::make_item;
 use crate::types::{
     CleanerContext, ColdCacheEntry, ItemStatus, Language, ScanCategory, ScanItem, ScanResult,
@@ -7,7 +7,7 @@ use crate::types::{
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const COLD_THRESHOLD_DAYS: u64 = 14;
+pub const COLD_THRESHOLD_DAYS: u64 = crate::config::DEFAULT_COLD_THRESHOLD_DAYS;
 const MS_PER_DAY: u64 = 86_400_000;
 
 pub struct ColdCacheTarget;
@@ -21,14 +21,6 @@ pub(crate) struct ColdCacheFinding {
     pub age_days: u64,
 }
 
-fn entry_size(path: &Path) -> u64 {
-    if path.is_dir() {
-        get_dir_size(path)
-    } else {
-        get_file_size(path)
-    }
-}
-
 fn is_uv_bucket_dir(name: &str) -> bool {
     let Some((_, ver)) = name.rsplit_once("-v") else {
         return false;
@@ -40,6 +32,7 @@ fn maybe_push_cold_entry(
     path: &Path,
     source: &str,
     label: String,
+    cache: &mut DirSizeCache,
     out: &mut Vec<ColdCacheFinding>,
     now_ms: u64,
     threshold_days: u64,
@@ -47,7 +40,7 @@ fn maybe_push_cold_entry(
     let atime_ms = safe_atime_ms(path, now_ms);
     let age_days = now_ms.saturating_sub(atime_ms) / MS_PER_DAY;
     if age_days >= threshold_days {
-        let size_bytes = entry_size(path);
+        let size_bytes = cache.entry_size(path);
         if size_bytes > 0 {
             out.push(ColdCacheFinding {
                 source: source.to_string(),
@@ -64,6 +57,7 @@ fn maybe_push_cold_entry(
 fn scan_flat_cold_dir(
     dir: &Path,
     source: &str,
+    cache: &mut DirSizeCache,
     out: &mut Vec<ColdCacheFinding>,
     now_ms: u64,
     threshold_days: u64,
@@ -76,12 +70,21 @@ fn scan_flat_cold_dir(
         if name == ".DS_Store" {
             continue;
         }
-        maybe_push_cold_entry(&entry.path(), source, name, out, now_ms, threshold_days);
+        maybe_push_cold_entry(
+            &entry.path(),
+            source,
+            name,
+            cache,
+            out,
+            now_ms,
+            threshold_days,
+        );
     }
 }
 
 fn scan_uv_cold_dir(
     uv_dir: &Path,
+    cache: &mut DirSizeCache,
     out: &mut Vec<ColdCacheFinding>,
     tmp_out: Option<&mut Vec<(PathBuf, String, u64, u64)>>,
     now_ms: u64,
@@ -100,9 +103,9 @@ fn scan_uv_cold_dir(
         }
         if name.starts_with(".tmp") {
             if let Some(ref mut tmps) = tmp_out {
-                let size = entry_size(&full_path);
+                let size = cache.entry_size(&full_path);
                 if size > 0 {
-                    let mtime_ms = safe_mtime_ms(&full_path, now_ms);
+                    let mtime_ms = cache.effective_mtime_ms(&full_path, now_ms);
                     tmps.push((full_path, name, size, mtime_ms));
                 }
             }
@@ -124,6 +127,7 @@ fn scan_uv_cold_dir(
                         &sub.path(),
                         "uv",
                         format!("{name}/{sub_name}"),
+                        cache,
                         out,
                         now_ms,
                         threshold_days,
@@ -131,13 +135,14 @@ fn scan_uv_cold_dir(
                 }
             }
         } else {
-            maybe_push_cold_entry(&full_path, "uv", name, out, now_ms, threshold_days);
+            maybe_push_cold_entry(&full_path, "uv", name, cache, out, now_ms, threshold_days);
         }
     }
 }
 
 fn scan_puppeteer_cold_dir(
     dir: &Path,
+    cache: &mut DirSizeCache,
     out: &mut Vec<ColdCacheFinding>,
     now_ms: u64,
     threshold_days: u64,
@@ -168,6 +173,7 @@ fn scan_puppeteer_cold_dir(
                         &sub.path(),
                         "puppeteer",
                         format!("{name}/{sub_name}"),
+                        cache,
                         out,
                         now_ms,
                         threshold_days,
@@ -175,10 +181,26 @@ fn scan_puppeteer_cold_dir(
                 }
             }
             if !has_children {
-                maybe_push_cold_entry(&full_path, "puppeteer", name, out, now_ms, threshold_days);
+                maybe_push_cold_entry(
+                    &full_path,
+                    "puppeteer",
+                    name,
+                    cache,
+                    out,
+                    now_ms,
+                    threshold_days,
+                );
             }
         } else {
-            maybe_push_cold_entry(&full_path, "puppeteer", name, out, now_ms, threshold_days);
+            maybe_push_cold_entry(
+                &full_path,
+                "puppeteer",
+                name,
+                cache,
+                out,
+                now_ms,
+                threshold_days,
+            );
         }
     }
 }
@@ -186,16 +208,19 @@ fn scan_puppeteer_cold_dir(
 pub(crate) fn collect_cold_caches(ctx: &CleanerContext) -> Vec<ColdCacheEntry> {
     let now = ctx.now();
     let threshold_days = crate::config::load_config(ctx).cold_threshold_days;
+    let mut cache = DirSizeCache::new();
     let mut findings = Vec::new();
     scan_flat_cold_dir(
         &ctx.home_dir.join(".npm/_npx"),
         "npm/_npx",
+        &mut cache,
         &mut findings,
         now,
         threshold_days,
     );
     scan_uv_cold_dir(
         &ctx.home_dir.join(".cache/uv"),
+        &mut cache,
         &mut findings,
         None,
         now,
@@ -204,6 +229,7 @@ pub(crate) fn collect_cold_caches(ctx: &CleanerContext) -> Vec<ColdCacheEntry> {
     scan_flat_cold_dir(
         &ctx.home_dir.join("Library/Caches/pnpm/dlx"),
         "pnpm/dlx",
+        &mut cache,
         &mut findings,
         now,
         threshold_days,
@@ -211,12 +237,14 @@ pub(crate) fn collect_cold_caches(ctx: &CleanerContext) -> Vec<ColdCacheEntry> {
     scan_flat_cold_dir(
         &ctx.home_dir.join(".cache/pnpm/dlx"),
         "pnpm/dlx",
+        &mut cache,
         &mut findings,
         now,
         threshold_days,
     );
     scan_puppeteer_cold_dir(
         &ctx.home_dir.join(".cache/puppeteer"),
+        &mut cache,
         &mut findings,
         now,
         threshold_days,
@@ -224,6 +252,7 @@ pub(crate) fn collect_cold_caches(ctx: &CleanerContext) -> Vec<ColdCacheEntry> {
     scan_flat_cold_dir(
         &ctx.home_dir.join("Library/Caches/ms-playwright"),
         "ms-playwright",
+        &mut cache,
         &mut findings,
         now,
         threshold_days,
@@ -231,6 +260,7 @@ pub(crate) fn collect_cold_caches(ctx: &CleanerContext) -> Vec<ColdCacheEntry> {
     scan_flat_cold_dir(
         &ctx.home_dir.join(".cache/ms-playwright"),
         "ms-playwright",
+        &mut cache,
         &mut findings,
         now,
         threshold_days,
@@ -238,6 +268,7 @@ pub(crate) fn collect_cold_caches(ctx: &CleanerContext) -> Vec<ColdCacheEntry> {
     scan_flat_cold_dir(
         &ctx.home_dir.join("AppData/Local/ms-playwright"),
         "ms-playwright",
+        &mut cache,
         &mut findings,
         now,
         threshold_days,
@@ -245,6 +276,7 @@ pub(crate) fn collect_cold_caches(ctx: &CleanerContext) -> Vec<ColdCacheEntry> {
     scan_flat_cold_dir(
         &ctx.home_dir.join("AppData/Local/pnpm/dlx"),
         "pnpm/dlx",
+        &mut cache,
         &mut findings,
         now,
         threshold_days,
@@ -252,12 +284,14 @@ pub(crate) fn collect_cold_caches(ctx: &CleanerContext) -> Vec<ColdCacheEntry> {
     scan_flat_cold_dir(
         &ctx.home_dir.join("AppData/Local/npm-cache/_npx"),
         "npm/_npx",
+        &mut cache,
         &mut findings,
         now,
         threshold_days,
     );
     scan_uv_cold_dir(
         &ctx.home_dir.join("AppData/Local/uv/cache"),
+        &mut cache,
         &mut findings,
         None,
         now,
@@ -298,6 +332,13 @@ impl AgentTarget for ColdCacheTarget {
 
     fn scan(&self, ctx: &CleanerContext, exempt_hours: u64, lang: Language) -> ScanResult {
         let now_ms = ctx.now();
+        let usage_dirs = self.claimed_dirs(ctx);
+        // Do NOT pre-index `usage_dirs` before checking `safe_atime_ms`! On Linux `relatime`,
+        // `fs::read_dir` on a directory with atime > 24h updates its atime to `now`, which would
+        // wipe out cold-cache age before detection. `DirSizeCache` reuses child stats indexed
+        // during cold-cache inspection when `total_usage_bytes(&usage_dirs)` runs at the end.
+        let mut cache = DirSizeCache::new();
+
         let mut items: Vec<ScanItem> = Vec::new();
         let npx_dir = ctx.home_dir.join(".npm/_npx");
         let npx_win_dir = ctx.home_dir.join("AppData/Local/npm-cache/_npx");
@@ -315,16 +356,25 @@ impl AgentTarget for ColdCacheTarget {
         let mut findings = Vec::new();
         let mut uv_tmps = Vec::new();
 
-        scan_flat_cold_dir(&npx_dir, "npm/_npx", &mut findings, now_ms, threshold_days);
+        scan_flat_cold_dir(
+            &npx_dir,
+            "npm/_npx",
+            &mut cache,
+            &mut findings,
+            now_ms,
+            threshold_days,
+        );
         scan_flat_cold_dir(
             &npx_win_dir,
             "npm/_npx",
+            &mut cache,
             &mut findings,
             now_ms,
             threshold_days,
         );
         scan_uv_cold_dir(
             &uv_dir,
+            &mut cache,
             &mut findings,
             Some(&mut uv_tmps),
             now_ms,
@@ -332,6 +382,7 @@ impl AgentTarget for ColdCacheTarget {
         );
         scan_uv_cold_dir(
             &uv_win_dir,
+            &mut cache,
             &mut findings,
             Some(&mut uv_tmps),
             now_ms,
@@ -340,6 +391,7 @@ impl AgentTarget for ColdCacheTarget {
         scan_flat_cold_dir(
             &pnpm_dlx_lib,
             "pnpm/dlx",
+            &mut cache,
             &mut findings,
             now_ms,
             threshold_days,
@@ -347,6 +399,7 @@ impl AgentTarget for ColdCacheTarget {
         scan_flat_cold_dir(
             &pnpm_dlx_xdg,
             "pnpm/dlx",
+            &mut cache,
             &mut findings,
             now_ms,
             threshold_days,
@@ -354,14 +407,22 @@ impl AgentTarget for ColdCacheTarget {
         scan_flat_cold_dir(
             &pnpm_dlx_win,
             "pnpm/dlx",
+            &mut cache,
             &mut findings,
             now_ms,
             threshold_days,
         );
-        scan_puppeteer_cold_dir(&puppeteer_dir, &mut findings, now_ms, threshold_days);
+        scan_puppeteer_cold_dir(
+            &puppeteer_dir,
+            &mut cache,
+            &mut findings,
+            now_ms,
+            threshold_days,
+        );
         scan_flat_cold_dir(
             &playwright_dir,
             "ms-playwright",
+            &mut cache,
             &mut findings,
             now_ms,
             threshold_days,
@@ -369,6 +430,7 @@ impl AgentTarget for ColdCacheTarget {
         scan_flat_cold_dir(
             &playwright_xdg,
             "ms-playwright",
+            &mut cache,
             &mut findings,
             now_ms,
             threshold_days,
@@ -376,6 +438,7 @@ impl AgentTarget for ColdCacheTarget {
         scan_flat_cold_dir(
             &playwright_win,
             "ms-playwright",
+            &mut cache,
             &mut findings,
             now_ms,
             threshold_days,
@@ -424,17 +487,7 @@ impl AgentTarget for ColdCacheTarget {
             ));
         }
 
-        let disk_usage_bytes = get_dir_size(&npx_dir)
-            + get_dir_size(&npx_win_dir)
-            + get_dir_size(&uv_dir)
-            + get_dir_size(&uv_win_dir)
-            + get_dir_size(&pnpm_dlx_lib)
-            + get_dir_size(&pnpm_dlx_xdg)
-            + get_dir_size(&pnpm_dlx_win)
-            + get_dir_size(&puppeteer_dir)
-            + get_dir_size(&playwright_dir)
-            + get_dir_size(&playwright_xdg)
-            + get_dir_size(&playwright_win);
+        let disk_usage_bytes = cache.total_usage_bytes(&usage_dirs);
         let total_bytes = items.iter().map(|i| i.size_bytes).sum();
 
         ScanResult {
