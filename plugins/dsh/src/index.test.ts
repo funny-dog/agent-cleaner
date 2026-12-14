@@ -338,6 +338,7 @@ async function withRouteHarness(
     injectedDeps: string[][];
     getExecCount: () => Promise<number>;
   }) => Promise<void>,
+  extraServices: Record<string, any> = {},
 ): Promise<void> {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'dsh-plugin-http-'));
   const logFile = path.join(tmpDir, 'exec.log');
@@ -384,19 +385,40 @@ async function withRouteHarness(
   if (connectionService !== undefined) {
     services.connection = connectionService;
   }
+  Object.assign(services, extraServices);
 
-  const makeCtx = () => ({
+  const makeCtx = (granted: Set<string> = new Set()) => ({
     get(svc: string) {
+      if (svc === 'connection' && services.connection?.__requireAuthInject) {
+        const hasAuth = granted.has('connection.authentication');
+        return {
+          ...services.connection,
+          admit(facts: any) {
+            if (!hasAuth) {
+              throw new Error('cannot get property "connection.authentication" without inject');
+            }
+            return services.connection.admit(facts);
+          },
+        };
+      }
       return services[svc];
     },
+    __granted: granted,
     effect(fn: () => unknown) {
       return fn();
     },
-    inject(deps: string[], cb: (sctx: any) => void) {
+    inject(deps: string[], cb: (sctx: any) => unknown) {
       injectedDeps.push(deps);
       if (deps.every((d) => services[d] !== undefined)) {
-        cb(makeCtx());
+        const nextGranted = new Set([...granted, ...deps]);
+        const cleanup = cb(makeCtx(nextGranted));
+        return {
+          dispose: () => {
+            if (typeof cleanup === 'function') cleanup();
+          },
+        };
       }
+      return { dispose: () => {} };
     },
   });
 
@@ -498,6 +520,62 @@ test('DSH HTTP routes enforce connection.requestRejection before method check (4
 
       assert.equal(await getExecCount(), 0);
     },
+  );
+});
+
+test('DSH 0.2.3+/0.3.0 HTTP routes support connection.admit with connection.authentication inject', async () => {
+  let mode: 'allow' | '401' | '403' | 'undefined' | 'throw' = 'allow';
+  const seenFacts: any[] = [];
+  await withRouteHarness(
+    {
+      __requireAuthInject: true,
+      admit: (facts: any) => {
+        seenFacts.push(facts);
+        if (mode === 'allow') return { peer: 'browser' };
+        if (mode === '401') return { rejection: 401 };
+        if (mode === '403') return { rejection: 403 };
+        if (mode === 'undefined') return undefined;
+        throw new Error('admit exploded');
+      },
+    },
+    async ({ baseUrl, routes, injectedDeps, getExecCount }) => {
+      assert.ok(routes.has('/agent-cleaner/api/overview'));
+      assert.ok(routes.has('/agent-cleaner/api/config'));
+      assert.ok(
+        injectedDeps.some(
+          (deps) => deps.includes('connection') && deps.includes('connection.authentication'),
+        ),
+      );
+
+      mode = 'allow';
+      const rOk = await fetch(`${baseUrl}/agent-cleaner/api/config`);
+      assert.equal(rOk.status, 200);
+      assert.equal(seenFacts.length, 1);
+      assert.equal(seenFacts[0].method, 'GET');
+      assert.match(seenFacts[0].url, /^http:\/\/127\.0\.0\.1:\d+\/agent-cleaner\/api\/config$/);
+
+      mode = '401';
+      const r401 = await fetch(`${baseUrl}/agent-cleaner/api/config`);
+      assert.equal(r401.status, 401);
+      assert.deepEqual(await r401.json(), { ok: false, error: 'Unauthorized' });
+
+      mode = '403';
+      const r403 = await fetch(`${baseUrl}/agent-cleaner/api/config`);
+      assert.equal(r403.status, 403);
+      assert.deepEqual(await r403.json(), { ok: false, error: 'Forbidden' });
+
+      mode = 'undefined';
+      const rUndef = await fetch(`${baseUrl}/agent-cleaner/api/config`);
+      assert.equal(rUndef.status, 403);
+
+      mode = 'throw';
+      const rThrow = await fetch(`${baseUrl}/agent-cleaner/api/config`);
+      assert.equal(rThrow.status, 403);
+
+      // Only the first allowed request should have invoked the CLI
+      assert.equal(await getExecCount(), 1);
+    },
+    { 'connection.authentication': {} },
   );
 });
 

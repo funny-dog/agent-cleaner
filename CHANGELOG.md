@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.1
+
+- fix(dsh): support DeepSeek Harness `0.2.3+` / `0.3.0` `connection.admit(facts)` request gate (with scoped `['connection', 'connection.authentication']` injection) alongside legacy `connection.requestRejection(req)`, fixing `HTTP 404` on `/agent-cleaner/api/*` routes after upgrading to DSH `0.3.0`.
+
 ## 0.4.0
 
 - feat(desktop,ci): achieve full Desktop app parity with `cleaner-core` (`CleanupTab`, `McpTab` with cross-agent conflicts, `DoctorTab` with selective per-issue fix & config backup history/rollback, `TrashTab` with retention pruning, `SettingsTab` for global `config.toml`/whitelists, live scan progress, native file manager reveal, single-instance lock, cross-platform macOS/Windows tray positioning & background patrol), upgrade GitHub Actions to Node 24-native versions, and add macOS (`darwin-arm64`/`darwin-x64` `.dmg`/`.app.tar.gz`) & Windows (`win32-x64` NSIS `-setup.exe`/`.msi`) release packaging.

@@ -48,7 +48,7 @@ function readPluginVersion(): string {
   } catch {
     // ignore and fallback
   }
-  return '0.4.0';
+  return '0.4.1';
 }
 
 export const PLUGIN_VERSION = readPluginVersion();
@@ -728,6 +728,24 @@ function buildTextOutputSpec() {
   };
 }
 
+function buildAdmissionFacts(req: IncomingMessage) {
+  const host = req.headers?.host ?? 'localhost';
+  const encrypted = (req.socket as { encrypted?: boolean } | undefined)?.encrypted === true;
+  const scheme = encrypted ? 'https' : 'http';
+  let url: string;
+  try {
+    url = new URL(req.url ?? '/', `${scheme}://${host}`).href;
+  } catch {
+    url = `${scheme}://localhost/`;
+  }
+  return {
+    method: req.method ?? 'GET',
+    headers: req.headers ?? {},
+    socket: req.socket,
+    url,
+  };
+}
+
 function registerHttpRoutes(
   ctx: any,
   config: DshPluginConfig | undefined,
@@ -737,13 +755,30 @@ function registerHttpRoutes(
   ctx.inject(['webServer', 'connection'], (sctx: any) => {
     const webServer = resolveService(sctx, 'webServer');
     const connection = resolveService(sctx, 'connection');
+    const hasRequestRejection = typeof connection?.requestRejection === 'function';
+    const hasAdmit = typeof connection?.admit === 'function';
     if (
       !webServer ||
       typeof webServer.register !== 'function' ||
       !connection ||
-      typeof connection.requestRejection !== 'function'
+      (!hasRequestRejection && !hasAdmit)
     ) {
       return;
+    }
+
+    // DSH 0.2.3+ / 0.3.0 replaced `connection.requestRejection(req)` with `connection.admit(facts)`,
+    // which reads `connection.authentication` through the caller's Cordis context. Declaring
+    // `['connection', 'connection.authentication']` in a child scope makes that read legal while
+    // leaving legacy hosts (without `connection.authentication`) unaffected.
+    let authScopeCtx: any;
+    let authScope: { dispose?: () => unknown } | undefined;
+    if (hasAdmit && !hasRequestRejection && typeof sctx.inject === 'function') {
+      authScope = sctx.inject(['connection', 'connection.authentication'], (loginCtx: any) => {
+        authScopeCtx = loginCtx;
+        return () => {
+          if (authScopeCtx === loginCtx) authScopeCtx = undefined;
+        };
+      });
     }
 
     let overviewCache: { key: string; data: Record<string, unknown> } | null = null;
@@ -779,7 +814,21 @@ function registerHttpRoutes(
     const checkConnectionRejection = (req: IncomingMessage, res: ServerResponse): boolean => {
       let refused: number | undefined;
       try {
-        refused = connection.requestRejection(req);
+        const activeConnection = resolveService(authScopeCtx ?? sctx, 'connection') ?? connection;
+        if (typeof activeConnection?.requestRejection === 'function') {
+          refused = activeConnection.requestRejection(req);
+        } else if (typeof activeConnection?.admit === 'function') {
+          const answer = activeConnection.admit(buildAdmissionFacts(req));
+          if (typeof answer?.rejection === 'number') {
+            refused = answer.rejection;
+          } else if (answer === undefined || answer === null) {
+            refused = 403;
+          } else {
+            refused = undefined;
+          }
+        } else {
+          refused = 403;
+        }
       } catch {
         refused = 403;
       }
@@ -892,7 +941,15 @@ function registerHttpRoutes(
         progressClients.clear();
       };
 
+      const disposeAuthScope = () => {
+        if (authScope && typeof authScope.dispose === 'function') {
+          void Promise.resolve(authScope.dispose()).catch(() => {});
+        }
+        authScopeCtx = undefined;
+      };
+
       return [
+        disposeAuthScope,
         progressDisposer,
         closeSseClients,
         route('/agent-cleaner/api/overview', 'GET', async (_body, req) => {
