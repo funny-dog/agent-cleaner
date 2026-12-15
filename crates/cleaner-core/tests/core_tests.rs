@@ -124,13 +124,12 @@ fn test_dsh_undeclared_modules_and_clean_restore_roundtrip() {
     let results = scan_all(&ctx, &ScanOptions::default());
     let dsh = results.iter().find(|r| r.agent == "dsh").unwrap();
     assert_eq!(dsh.items.len(), 2);
-    assert!(dsh
-        .items
-        .iter()
-        .all(|i| i.category == ScanCategory::NodeModules));
+    assert!(dsh.items.iter().all(|i| {
+        i.category == ScanCategory::NodeModules && i.recommendation == CleanRecommendation::Optional
+    }));
 
-    // Clean only recommended items (the 2 orphan DSH modules + opencode log)
-    let report = clean(
+    // Clean only recommended items: must clean opencode log while protecting Optional DSH node_modules
+    let rec_report = clean(
         &ctx,
         &CleanOptions {
             exempt_hours: Some(24),
@@ -138,6 +137,26 @@ fn test_dsh_undeclared_modules_and_clean_restore_roundtrip() {
             agent_filter: None,
             selected_ids: None,
             only_recommended: true,
+            lang: Some(Language::En),
+            permanent: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(rec_report.cleaned_count, 1);
+    assert!(profile.join("node_modules/orphan-pkg").exists());
+    let rec_batch_id = rec_report.batch_id.expect("rec_batch_id");
+    restore_batch(&ctx, &rec_batch_id).unwrap();
+    purge_batch(&ctx, &rec_batch_id).unwrap();
+
+    // Explicit opt-in clean (including Optional items) moves all 3 items to trash and restores cleanly
+    let report = clean(
+        &ctx,
+        &CleanOptions {
+            exempt_hours: Some(24),
+            dry_run: false,
+            agent_filter: None,
+            selected_ids: None,
+            only_recommended: false,
             lang: Some(Language::En),
             permanent: false,
         },
@@ -1549,7 +1568,7 @@ fn test_subitem_scanning_protects_active_and_cleans_stale_entries() {
     );
     assert_eq!(
         find_item("cursor", "projects/proj-old").recommendation,
-        CleanRecommendation::Recommended
+        CleanRecommendation::Optional
     );
 
     assert_eq!(
@@ -1576,7 +1595,7 @@ fn test_subitem_scanning_protects_active_and_cleans_stale_entries() {
     );
     assert_eq!(
         find_item("claude", "file-history/sess-old").recommendation,
-        CleanRecommendation::Recommended
+        CleanRecommendation::Optional
     );
 
     // Cleaning non-exempt items must remove all 5 old sub-items while preserving all 5 active ones
@@ -1752,4 +1771,222 @@ cleanable = [
     assert!(!old_sess.exists());
     assert!(!extra_cache.exists());
     assert!(fh_dir.exists() && active_empty_sess.exists());
+}
+
+#[test]
+fn test_accidental_deletion_guards_across_targets() {
+    use std::time::{Duration, SystemTime};
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    let old_time = SystemTime::now() - Duration::from_secs(72 * 3600);
+
+    let write_with_age = |path: &Path, data: &[u8], is_old: bool| {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, data).unwrap();
+        if is_old {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(old_time)
+                .unwrap();
+        }
+    };
+
+    // 1. Codex active session rollout file (>24h old) MUST NEVER be flagged or deleted
+    let codex_active_rollout =
+        home.join(".codex/sessions/2026/12/13/rollout-2026-12-13T05-18-46-abc.jsonl");
+    write_with_age(
+        &codex_active_rollout,
+        b"{\"type\":\"session_meta\"}\n",
+        true,
+    );
+
+    // 2. Codex SQLite log group: old main DB + recent WAL => whole group MUST be Exempt
+    let codex_logs_db = home.join(".codex/logs_2.sqlite");
+    let codex_logs_wal = home.join(".codex/logs_2.sqlite-wal");
+    write_with_age(&codex_logs_db, b"sqlite-main", true);
+    write_with_age(&codex_logs_wal, b"recent-wal-write", false);
+
+    // 3. Recent Tmp & Updater MUST respect the 24h active guard
+    let recent_tmp = home.join(".codex/.tmp/in-flight.tmp");
+    let recent_scratch = home.join(".gemini/antigravity/scratch/active.txt");
+    let recent_updater = home.join("Library/Caches/com.anthropic.claudefordesktop.ShipIt/pkg.zip");
+    write_with_age(&recent_tmp, b"working", false);
+    write_with_age(&recent_scratch, b"working", false);
+    write_with_age(&recent_updater, b"downloading", false);
+
+    // 4. Claude mixed project dir: latest session points to missing worktree, older session points
+    // to existing project => MUST NOT be flagged as OrphanSession
+    let alive_proj = home.join("codes/real-project");
+    fs::create_dir_all(&alive_proj).unwrap();
+    let mixed_claude_dir = home.join(".claude/projects/-Users-me-codes-real-project");
+    write_with_age(
+        &mixed_claude_dir.join("older-valid.jsonl"),
+        format!("{}\n", json!({ "cwd": alive_proj.to_string_lossy() })).as_bytes(),
+        true,
+    );
+    write_with_age(
+        &mixed_claude_dir.join("newer-worktree.jsonl"),
+        format!(
+            "{}\n",
+            json!({ "cwd": home.join("codes/deleted-worktree").to_string_lossy() })
+        )
+        .as_bytes(),
+        false,
+    );
+
+    // 5. Claude orphan project with non-empty memory/ => downgraded to Optional
+    let orphan_with_mem = home.join(".claude/projects/-Users-me-codes-old-with-mem");
+    write_with_age(
+        &orphan_with_mem.join("s1.jsonl"),
+        format!(
+            "{}\n",
+            json!({ "cwd": home.join("codes/deleted-with-mem").to_string_lossy() })
+        )
+        .as_bytes(),
+        true,
+    );
+    write_with_age(
+        &orphan_with_mem.join("memory/MEMORY.md"),
+        b"# Important memory",
+        true,
+    );
+
+    // 6. Claude >10MB active JSONL transcript => Optional (never auto-recommended)
+    let mut big_jsonl =
+        format!("{}\n", json!({ "cwd": alive_proj.to_string_lossy() })).into_bytes();
+    big_jsonl.resize(10 * 1024 * 1024 + 1024, b' ');
+    let big_jsonl_path = mixed_claude_dir.join("long-session.jsonl");
+    write_with_age(&big_jsonl_path, &big_jsonl, true);
+
+    // 7. OpenCode storage & bin, ZCode rollout, Continue dev_data => Optional
+    let oc_storage = home.join(".local/share/opencode/storage/session/s1.json");
+    let oc_bin = home.join(".local/share/opencode/bin/rust-analyzer");
+    let zcode_rollout = home.join(".zcode/cli/rollout/session-1.jsonl");
+    let continue_dev = home.join(".continue/dev_data/events.jsonl");
+    write_with_age(&oc_storage, b"{}", true);
+    write_with_age(&oc_bin, b"bin", true);
+    write_with_age(&zcode_rollout, b"{}", true);
+    write_with_age(&continue_dev, b"{}", true);
+
+    // 8. DSH unmatched non-tmp workspace session dir => Optional
+    fs::create_dir_all(home.join(".dsh/storages")).unwrap();
+    fs::write(
+        home.join(".dsh/storages/workspace.json"),
+        r#"{"tables":{"workspaces":{"ws-1":{"path":"/other","sessionIds":["session-x"]}}}}"#,
+    )
+    .unwrap();
+    let dsh_unmatched = home.join(".dsh/sessions/--Users-me-weird-path--/session-unmatched/s.zstd");
+    write_with_age(&dsh_unmatched, b"data", true);
+
+    // 9. One genuinely safe old log file to confirm Recommended clean still works
+    let safe_old_log = home.join(".claude/debug/stale.log");
+    write_with_age(&safe_old_log, b"stale debug log", true);
+
+    let mut ctx = CleanerContext::with_home(home.to_path_buf());
+    ctx.skip_system_processes = true;
+
+    let results = scan_all(
+        &ctx,
+        &ScanOptions {
+            exempt_hours: Some(24),
+            agent_filter: None,
+            lang: Some(Language::En),
+        },
+    );
+
+    let all_items: Vec<_> = results.iter().flat_map(|r| &r.items).collect();
+
+    // Codex active session must not appear in cleanable items at all
+    assert!(!all_items
+        .iter()
+        .any(|i| i.path.contains(".codex/sessions") || i.path.contains(".codex\\sessions")));
+    // Codex disk usage still counts `~/.codex`
+    let codex_res = results.iter().find(|r| r.agent == "codex").unwrap();
+    assert!(codex_res.disk_usage_bytes > 0);
+
+    // Codex SQLite main DB protected by recent WAL sibling
+    let db_item = all_items
+        .iter()
+        .find(|i| path_ends_with(&i.path, ".codex/logs_2.sqlite"))
+        .unwrap();
+    assert_eq!(db_item.recommendation, CleanRecommendation::Exempt);
+
+    // Recent Tmp & Updater are Exempt
+    for suffix in [
+        ".codex/.tmp",
+        ".gemini/antigravity/scratch",
+        "com.anthropic.claudefordesktop.ShipIt",
+    ] {
+        let it = all_items
+            .iter()
+            .find(|i| path_ends_with(&i.path, suffix))
+            .unwrap_or_else(|| panic!("expected item ending with {suffix}"));
+        assert_eq!(
+            it.recommendation,
+            CleanRecommendation::Exempt,
+            "recent {suffix} must be Exempt"
+        );
+    }
+
+    // Mixed Claude project is NOT an orphan
+    assert!(!all_items
+        .iter()
+        .any(|i| path_ends_with(&i.path, "-Users-me-codes-real-project")));
+
+    // Orphan with memory, BloatedJsonl, OpenCode storage/bin, ZCode rollout, Continue dev_data,
+    // and DSH unmatched session MUST all be Optional
+    for suffix in [
+        "-Users-me-codes-old-with-mem",
+        "long-session.jsonl",
+        "opencode/storage",
+        "opencode/bin",
+        ".zcode/cli/rollout",
+        ".continue/dev_data",
+        "--Users-me-weird-path--",
+    ] {
+        let it = all_items
+            .iter()
+            .find(|i| path_ends_with(&i.path, suffix))
+            .unwrap_or_else(|| panic!("expected item ending with {suffix}"));
+        assert_eq!(
+            it.recommendation,
+            CleanRecommendation::Optional,
+            "{suffix} must be Optional, not Recommended"
+        );
+    }
+
+    // Default MCP cleaner_clean (omitting onlyRecommended & selectedIds) must only remove safe_old_log
+    let clean_req = json!({
+        "jsonrpc": "2.0",
+        "id": 99,
+        "method": "tools/call",
+        "params": { "name": "cleaner_clean", "arguments": {} }
+    })
+    .to_string();
+    let resp: serde_json::Value =
+        serde_json::from_str(&handle_rpc_line(&ctx, &clean_req).unwrap()).unwrap();
+    let report_json: serde_json::Value =
+        serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(report_json["cleanedCount"], 1);
+
+    // Verify every protected / optional file still exists, while safe_old_log was moved to trash
+    assert!(!safe_old_log.exists());
+    assert!(codex_active_rollout.exists());
+    assert!(codex_logs_db.exists());
+    assert!(codex_logs_wal.exists());
+    assert!(recent_tmp.exists());
+    assert!(recent_scratch.exists());
+    assert!(recent_updater.exists());
+    assert!(big_jsonl_path.exists());
+    assert!(orphan_with_mem.join("memory/MEMORY.md").exists());
+    assert!(oc_storage.exists());
+    assert!(oc_bin.exists());
+    assert!(zcode_rollout.exists());
+    assert!(continue_dev.exists());
+    assert!(dsh_unmatched.exists());
 }

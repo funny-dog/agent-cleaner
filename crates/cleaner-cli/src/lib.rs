@@ -74,9 +74,12 @@ enum Commands {
         /// Skip interactive prompts
         #[arg(short = 'y', long)]
         yes: bool,
-        /// Only clean safe recommended items
+        /// Only clean safe recommended items (default in non-interactive --yes/--json mode)
         #[arg(long)]
         only_recommended: bool,
+        /// Also clean optional items (archives, backups, snapshots, undeclared node_modules) in non-interactive mode
+        #[arg(long)]
+        include_optional: bool,
         /// Exempt files modified within N hours (e.g. 24h, 48h; defaults to config.toml)
         #[arg(long)]
         older_than: Option<String>,
@@ -300,6 +303,7 @@ pub fn run() -> Result<()> {
             json,
             yes,
             only_recommended,
+            include_optional,
             older_than,
             ids,
             lang,
@@ -310,6 +314,7 @@ pub fn run() -> Result<()> {
             json,
             yes,
             only_recommended,
+            include_optional,
             older_than.as_deref(),
             ids,
             lang.as_deref(),
@@ -427,6 +432,7 @@ fn execute_clean(
     json: bool,
     yes: bool,
     only_recommended: bool,
+    include_optional: bool,
     older_than: Option<&str>,
     ids: Option<String>,
     lang: Option<&str>,
@@ -441,7 +447,7 @@ fn execute_clean(
             .collect::<Vec<_>>()
     });
 
-    if !yes && !json && selected_ids.is_none() && !only_recommended {
+    if !yes && !json && selected_ids.is_none() && !only_recommended && !include_optional {
         let results = scan_all(
             ctx,
             &ScanOptions {
@@ -496,6 +502,17 @@ fn execute_clean(
         );
     }
 
+    let has_selected_ids = selected_ids.as_ref().is_some_and(|v| !v.is_empty());
+    // Safety guard: in non-interactive batch mode without explicit `--ids`, default to cleaning
+    // only `Recommended` items unless the user explicitly passes `--include-optional`.
+    let effective_only_recommended = if has_selected_ids {
+        only_recommended
+    } else if include_optional {
+        false
+    } else {
+        only_recommended || yes || json
+    };
+
     let report = clean(
         ctx,
         &CleanOptions {
@@ -503,7 +520,7 @@ fn execute_clean(
             dry_run,
             agent_filter: None,
             selected_ids,
-            only_recommended,
+            only_recommended: effective_only_recommended,
             lang: Some(parsed_lang),
             permanent,
         },
@@ -1054,11 +1071,13 @@ fn run_interactive(
 
         match selection {
             0 => {
-                execute_clean(ctx, false, false, true, true, older_than, None, lang, false)?;
+                execute_clean(
+                    ctx, false, false, true, true, false, older_than, None, lang, false,
+                )?;
             }
             1 => {
                 execute_clean(
-                    ctx, false, false, false, false, older_than, None, lang, false,
+                    ctx, false, false, false, false, false, older_than, None, lang, false,
                 )?;
             }
             2 => {
@@ -1229,6 +1248,18 @@ mod tests {
                 .command,
             Some(Commands::Clean {
                 only_recommended: true,
+                include_optional: false,
+                yes: true,
+                ..
+            })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["ac", "clean", "--include-optional", "--yes"])
+                .unwrap()
+                .command,
+            Some(Commands::Clean {
+                only_recommended: false,
+                include_optional: true,
                 yes: true,
                 ..
             })

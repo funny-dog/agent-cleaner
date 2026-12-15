@@ -7,7 +7,9 @@ use crate::fs_safe::{
     DirSizeCache,
 };
 use crate::recommendation::make_item;
-use crate::types::{CleanerContext, ItemStatus, Language, ScanCategory, ScanItem, ScanResult};
+use crate::types::{
+    CleanRecommendation, CleanerContext, ItemStatus, Language, ScanCategory, ScanItem, ScanResult,
+};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -425,11 +427,18 @@ fn scan_dsh_sessions(
                 let size = cache.entry_size(&ws_session_dir);
                 if size > 0 {
                     let mtime = cache.effective_mtime_ms(&ws_session_dir, now_ms);
-                    let desc = lang.tr(
-                        "DSH 孤儿工作区会话（工作区已移除）",
-                        "Orphan DSH workspace sessions (workspace removed)",
-                    );
-                    items.push(make_item(
+                    let desc = if is_tmp_ws {
+                        lang.tr(
+                            "DSH 临时工作区孤儿会话 (/private/tmp)",
+                            "Orphan DSH temporary workspace sessions (/private/tmp)",
+                        )
+                    } else {
+                        lang.tr(
+                            "DSH 未匹配工作区会话（请确认原工作区已移除）",
+                            "Unmatched DSH workspace sessions (verify workspace was removed)",
+                        )
+                    };
+                    let mut item = make_item(
                         "dsh",
                         ScanCategory::OrphanSession,
                         ws_session_dir.to_string_lossy().to_string(),
@@ -440,7 +449,19 @@ fn scan_dsh_sessions(
                         exempt_hours,
                         now_ms,
                         lang,
-                    ));
+                    );
+                    // Only auto-recommend obvious `/private/tmp` orphans; unmatched directory names
+                    // could stem from encoding/symlink differences and must require manual review.
+                    if !is_tmp_ws && item.recommendation == CleanRecommendation::Recommended {
+                        item.recommendation = CleanRecommendation::Optional;
+                        item.recommendation_reason = lang
+                            .tr(
+                                "未在 workspace.json 中匹配到该工作区目录，为避免路径编码差异误删，请人工复核后再清理",
+                                "Workspace directory not matched in workspace.json; review manually before deleting",
+                            )
+                            .to_string();
+                    }
+                    items.push(item);
                 }
             }
         }

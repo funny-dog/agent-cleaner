@@ -1,6 +1,8 @@
 use super::{deduplicate_nested_items, push_dir_item_cached, push_subitems_or_dir, AgentTarget};
 use crate::fs_safe::DirSizeCache;
-use crate::types::{CleanerContext, ItemStatus, Language, ScanCategory, ScanItem, ScanResult};
+use crate::types::{
+    CleanRecommendation, CleanerContext, ItemStatus, Language, ScanCategory, ScanItem, ScanResult,
+};
 use std::path::PathBuf;
 
 pub struct OpenCodeTarget;
@@ -44,9 +46,9 @@ impl AgentTarget for OpenCodeTarget {
             ),
             (
                 share_dir.join("storage"),
-                ScanCategory::Cache,
-                "OpenCode 本地存储缓存",
-                "OpenCode local storage cache",
+                ScanCategory::Archive,
+                "OpenCode 历史会话与本地存储归档",
+                "OpenCode historical sessions & local storage archive",
                 true,
             ),
             (
@@ -58,9 +60,9 @@ impl AgentTarget for OpenCodeTarget {
             ),
             (
                 share_dir.join("bin"),
-                ScanCategory::Cache,
-                "OpenCode 语言服务与工具二进制缓存",
-                "OpenCode language service & tools binary cache",
+                ScanCategory::Snapshot,
+                "OpenCode 语言服务与工具二进制目录（删除后需重新下载）",
+                "OpenCode language server & tool binaries (will re-download if removed)",
                 false,
             ),
             (
@@ -134,9 +136,9 @@ impl AgentTarget for OpenCodeTarget {
                 ),
                 (
                     "storage",
-                    ScanCategory::Cache,
-                    "OpenCode 本地存储缓存",
-                    "OpenCode local storage cache",
+                    ScanCategory::Archive,
+                    "OpenCode 历史会话与本地存储归档",
+                    "OpenCode historical sessions & local storage archive",
                     true,
                 ),
                 (
@@ -196,6 +198,22 @@ impl AgentTarget for OpenCodeTarget {
                         now_ms,
                         lang,
                     );
+                }
+            }
+        }
+
+        for item in &mut items {
+            if item.path.ends_with("/opencode/bin") || item.path.ends_with("\\opencode\\bin") {
+                if item.recommendation == CleanRecommendation::Recommended {
+                    item.recommendation = CleanRecommendation::Optional;
+                }
+                if item.recommendation == CleanRecommendation::Optional {
+                    item.recommendation_reason = lang
+                        .tr(
+                            "OpenCode 下载的语言服务与工具二进制，清理后下次使用需重新下载",
+                            "Downloaded OpenCode LSP/tool binaries; will be re-downloaded on next use",
+                        )
+                        .to_string();
                 }
             }
         }

@@ -4,7 +4,7 @@ pub use crate::config::DEFAULT_EXEMPT_HOURS;
 
 pub fn evaluate_recommendation(
     category: &ScanCategory,
-    status: &ItemStatus,
+    _status: &ItemStatus,
     mtime_ms: u64,
     exempt_hours: u64,
     now_ms: u64,
@@ -13,6 +13,20 @@ pub fn evaluate_recommendation(
     let age_ms = now_ms.saturating_sub(mtime_ms);
     let exempt_window_ms = exempt_hours.saturating_mul(3_600_000);
     let is_recent = age_ms < exempt_window_ms;
+
+    if is_recent {
+        return (
+            CleanRecommendation::Exempt,
+            match lang {
+                Language::Zh => {
+                    format!("{exempt_hours} 小时内有活跃修改，默认受保护免于误清理")
+                }
+                Language::En => {
+                    format!("Modified within {exempt_hours}h; protected by active session guard")
+                }
+            },
+        );
+    }
 
     match category {
         ScanCategory::Updater => (
@@ -31,17 +45,6 @@ pub fn evaluate_recommendation(
             )
             .to_string(),
         ),
-        _ if is_recent && *status != ItemStatus::Orphan => (
-            CleanRecommendation::Exempt,
-            match lang {
-                Language::Zh => {
-                    format!("{exempt_hours} 小时内有活跃修改，默认受保护免于误清理")
-                }
-                Language::En => {
-                    format!("Modified within {exempt_hours}h; protected by active session guard")
-                }
-            },
-        ),
         ScanCategory::OrphanSession => (
             CleanRecommendation::Recommended,
             lang.tr(
@@ -50,22 +53,19 @@ pub fn evaluate_recommendation(
             )
             .to_string(),
         ),
-        _ if *status == ItemStatus::Orphan => (
+        ScanCategory::Cache | ScanCategory::ColdCache | ScanCategory::Log => (
             CleanRecommendation::Recommended,
             lang.tr(
-                "未在配置中声明的孤儿依赖或残留文件，可安全清理",
-                "Orphan artifact whose declaration or parent target no longer exists",
+                "过期缓存或历史运行日志，清理不影响核心配置与会话记录",
+                "Stale cache or historical runtime log; safe to remove",
             )
             .to_string(),
         ),
-        ScanCategory::Cache
-        | ScanCategory::ColdCache
-        | ScanCategory::Log
-        | ScanCategory::BloatedJsonl => (
-            CleanRecommendation::Recommended,
+        ScanCategory::BloatedJsonl => (
+            CleanRecommendation::Optional,
             lang.tr(
-                "过期缓存、历史日志或膨胀会话记录，清理不影响核心配置",
-                "Stale cache, historical log, or bloated session file; safe to remove",
+                "体积较大的活跃会话记录，删除后将无法恢复/继续该对话，请确认不再需要后再清理",
+                "Large active session transcript; deleting prevents resuming this conversation — review before removing",
             )
             .to_string(),
         ),

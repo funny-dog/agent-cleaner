@@ -519,9 +519,9 @@ impl EcosystemTarget for WorkbuddyTarget {
                 ),
                 (
                     "file-history",
-                    ScanCategory::Cache,
-                    "编辑器文件历史缓存",
-                    "editor file history cache",
+                    ScanCategory::Archive,
+                    "编辑器文件修改回滚历史",
+                    "editor file-history snapshots",
                     ScanGranularity::SubItems,
                 ),
                 (
@@ -704,9 +704,9 @@ impl EcosystemTarget for QoderTarget {
                 ),
                 (
                     "file-history",
-                    ScanCategory::Cache,
-                    "本地文件修改历史缓存",
-                    "local file history",
+                    ScanCategory::Archive,
+                    "本地文件修改回滚历史",
+                    "local file-history snapshots",
                     ScanGranularity::SubItems,
                 ),
             ] {
@@ -1044,9 +1044,9 @@ impl EcosystemTarget for CursorTarget {
             ),
             subitems_entry(
                 cursor.join("projects"),
-                ScanCategory::Cache,
-                "Cursor 项目级 Agent 缓存",
-                "Cursor per-project agent cache",
+                ScanCategory::Archive,
+                "Cursor 项目级 Agent 会话与缓存",
+                "Cursor per-project agent transcripts & cache",
                 ItemStatus::Active,
             ),
         ];
@@ -1307,9 +1307,9 @@ impl EcosystemTarget for ZCodeTarget {
             ),
             subitems_entry(
                 cli.join("rollout"),
-                ScanCategory::Log,
-                "ZCode CLI 会话滚动日志",
-                "ZCode CLI rollout session logs",
+                ScanCategory::Archive,
+                "ZCode CLI 会话记录归档",
+                "ZCode CLI rollout session archive",
                 ItemStatus::Active,
             ),
             subitems_entry(
@@ -1450,9 +1450,9 @@ impl EcosystemTarget for ContinueTarget {
             ),
             entry(
                 cont.join("dev_data"),
-                ScanCategory::Log,
-                "Continue 遥测与开发数据",
-                "Continue dev/telemetry data",
+                ScanCategory::Archive,
+                "Continue 遥测与本地开发数据",
+                "Continue dev/telemetry data archive",
                 ItemStatus::Active,
             ),
         ];

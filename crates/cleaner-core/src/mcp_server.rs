@@ -82,7 +82,10 @@ fn tool_definitions() -> Value {
                     "type": "object",
                     "properties": {
                         "exemptHours": { "type": "number" },
-                        "onlyRecommended": { "type": "boolean" },
+                        "onlyRecommended": {
+                            "type": "boolean",
+                            "description": "Only clean safe recommended items (defaults to true when selectedIds is omitted)"
+                        },
                         "dryRun": { "type": "boolean" },
                         "permanent": { "type": "boolean" },
                         "agent": { "type": "string" },
@@ -220,6 +223,14 @@ fn call_tool(ctx: &CleanerContext, name: &str, args: &Value) -> Result<Value, St
                 .get("agent")
                 .and_then(|v| v.as_str())
                 .map(|a| vec![a.to_string()]);
+            let selected_ids: Option<Vec<String>> = args.get("selectedIds").and_then(|v| {
+                v.as_array().map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(ToString::to_string))
+                        .collect()
+                })
+            });
+            let has_selected_ids = selected_ids.as_ref().is_some_and(|ids| !ids.is_empty());
             let opts = CleanOptions {
                 exempt_hours: args.get("exemptHours").and_then(|v| v.as_u64()),
                 dry_run: args
@@ -227,17 +238,11 @@ fn call_tool(ctx: &CleanerContext, name: &str, args: &Value) -> Result<Value, St
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false),
                 agent_filter,
-                selected_ids: args.get("selectedIds").and_then(|v| {
-                    v.as_array().map(|arr| {
-                        arr.iter()
-                            .filter_map(|x| x.as_str().map(ToString::to_string))
-                            .collect()
-                    })
-                }),
+                selected_ids,
                 only_recommended: args
                     .get("onlyRecommended")
                     .and_then(|v| v.as_bool())
-                    .unwrap_or(false),
+                    .unwrap_or(!has_selected_ids),
                 lang: Some(lang),
                 permanent: args
                     .get("permanent")

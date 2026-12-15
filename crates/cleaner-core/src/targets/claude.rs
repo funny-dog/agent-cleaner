@@ -7,8 +7,11 @@ use crate::fs_safe::{
     DirSizeCache,
 };
 use crate::recommendation::make_item;
-use crate::types::{CleanerContext, ItemStatus, Language, ScanCategory, ScanItem, ScanResult};
+use crate::types::{
+    CleanRecommendation, CleanerContext, ItemStatus, Language, ScanCategory, ScanItem, ScanResult,
+};
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -128,6 +131,11 @@ fn resolve_cwd_status(cwd: &Path) -> ItemStatus {
     }
 }
 
+fn has_non_empty_memory_dir(session_dir: &Path, cache: &mut DirSizeCache) -> bool {
+    let mem_dir = session_dir.join("memory");
+    mem_dir.is_dir() && cache.entry_size(&mem_dir) > 0
+}
+
 impl AgentTarget for ClaudeTarget {
     fn id(&self) -> &'static str {
         "claude"
@@ -201,7 +209,7 @@ impl AgentTarget for ClaudeTarget {
                     continue;
                 }
 
-                let mut latest_jsonl: Option<(std::path::PathBuf, u64)> = None;
+                let mut jsonl_files: Vec<(PathBuf, u64, u64)> = Vec::new();
                 let mut bloated_files: Vec<(PathBuf, u64, u64)> = Vec::new();
                 if let Ok(files) = fs::read_dir(&session_dir) {
                     for f in files.flatten() {
@@ -215,41 +223,82 @@ impl AgentTarget for ClaudeTarget {
                         if size > BLOATED_JSONL_THRESHOLD {
                             bloated_files.push((p.clone(), size, mtime));
                         }
+                        jsonl_files.push((p, size, mtime));
+                    }
+                }
 
-                        if latest_jsonl.as_ref().is_none_or(|(_, lm)| mtime > *lm) {
-                            latest_jsonl = Some((p, mtime));
+                // Check ALL JSONL files in the project directory: if ANY session references an
+                // existing or unmounted external cwd, NEVER classify the whole project dir as orphan.
+                jsonl_files.sort_by_key(|b| std::cmp::Reverse(b.2));
+                let mut seen_cwds: HashSet<String> = HashSet::new();
+                let mut latest_missing_cwd: Option<String> = None;
+                let mut any_non_orphan_cwd = false;
+                for (jsonl_path, _, _) in &jsonl_files {
+                    if let Some(cwd) = extract_cwd_from_jsonl(jsonl_path, 30) {
+                        if !seen_cwds.insert(cwd.clone()) {
+                            continue;
+                        }
+                        match resolve_cwd_status(Path::new(&cwd)) {
+                            ItemStatus::Orphan => {
+                                if latest_missing_cwd.is_none() {
+                                    latest_missing_cwd = Some(cwd);
+                                }
+                            }
+                            ItemStatus::Active | ItemStatus::Unmounted | ItemStatus::Cold => {
+                                any_non_orphan_cwd = true;
+                                break;
+                            }
                         }
                     }
                 }
 
                 let mut is_orphan_session = false;
-                if let Some((latest_path, _)) = latest_jsonl {
-                    if let Some(cwd) = extract_cwd_from_jsonl(&latest_path, 30) {
-                        if resolve_cwd_status(Path::new(&cwd)) == ItemStatus::Orphan {
-                            is_orphan_session = true;
-                            let dir_size = cache.entry_size(&session_dir);
-                            let dir_mtime = cache.effective_mtime_ms(&session_dir, now_ms);
-                            let desc = match lang {
-                                Language::Zh => {
-                                    format!("Claude 孤儿会话 — 原项目目录已不存在: {cwd}")
-                                }
-                                Language::En => {
-                                    format!("Orphan Claude session — project dir missing: {cwd}")
-                                }
-                            };
-                            items.push(make_item(
-                                "claude",
-                                ScanCategory::OrphanSession,
-                                session_dir.to_string_lossy().to_string(),
-                                dir_size,
-                                dir_mtime,
-                                desc,
-                                ItemStatus::Orphan,
-                                exempt_hours,
-                                now_ms,
-                                lang,
-                            ));
+                if !any_non_orphan_cwd {
+                    if let Some(cwd) = latest_missing_cwd {
+                        is_orphan_session = true;
+                        let dir_size = cache.entry_size(&session_dir);
+                        let dir_mtime = cache.effective_mtime_ms(&session_dir, now_ms);
+                        let has_memory = has_non_empty_memory_dir(&session_dir, &mut cache);
+                        let desc = match (lang, has_memory) {
+                            (Language::Zh, true) => {
+                                format!(
+                                    "Claude 孤儿会话（含项目记忆 memory/）— 原项目目录已不存在: {cwd}"
+                                )
+                            }
+                            (Language::Zh, false) => {
+                                format!("Claude 孤儿会话 — 原项目目录已不存在: {cwd}")
+                            }
+                            (Language::En, true) => {
+                                format!(
+                                    "Orphan Claude session (contains memory/) — project dir missing: {cwd}"
+                                )
+                            }
+                            (Language::En, false) => {
+                                format!("Orphan Claude session — project dir missing: {cwd}")
+                            }
+                        };
+                        let mut item = make_item(
+                            "claude",
+                            ScanCategory::OrphanSession,
+                            session_dir.to_string_lossy().to_string(),
+                            dir_size,
+                            dir_mtime,
+                            desc,
+                            ItemStatus::Orphan,
+                            exempt_hours,
+                            now_ms,
+                            lang,
+                        );
+                        if has_memory && item.recommendation == CleanRecommendation::Recommended {
+                            item.recommendation = CleanRecommendation::Optional;
+                            item.recommendation_reason = lang
+                                .tr(
+                                    "原项目目录已不存在，但包含 Claude 项目记忆 (memory/)，清理前请确认",
+                                    "Project dir is missing, but this folder contains Claude project memory (memory/); review before deleting",
+                                )
+                                .to_string();
                         }
+                        items.push(item);
                     }
                 }
 
@@ -259,8 +308,14 @@ impl AgentTarget for ClaudeTarget {
                     for (p, size, mtime) in bloated_files {
                         let mb = size as f64 / (1024.0 * 1024.0);
                         let desc = match lang {
-                            Language::Zh => format!("Claude 膨胀 JSONL 会话文件 ({mb:.1} MB)"),
-                            Language::En => format!("Bloated JSONL session file ({mb:.1} MB)"),
+                            Language::Zh => {
+                                format!("Claude 大体积会话记录 ({mb:.1} MB，清理后无法恢复该对话)")
+                            }
+                            Language::En => {
+                                format!(
+                                    "Large Claude session transcript ({mb:.1} MB; deleting prevents resuming it)"
+                                )
+                            }
                         };
                         items.push(make_item(
                             "claude",
@@ -282,9 +337,9 @@ impl AgentTarget for ClaudeTarget {
         for (subdir, category, zh, en, subitems) in [
             (
                 "file-history",
-                ScanCategory::Cache,
-                "Claude 文件修改历史缓存",
-                "Claude file-history cache",
+                ScanCategory::Archive,
+                "Claude 文件修改回滚快照 (file-history)",
+                "Claude file-history rewind snapshots",
                 true,
             ),
             (

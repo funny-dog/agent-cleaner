@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.2
+
+- fix(codex): stop scanning active unarchived Codex sessions (`~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`) as cleanable logs — prevents deleting live chat histories referenced by `state_5.sqlite` / `session_index.jsonl` (only `archived_sessions/` is scanned as `Optional`). Synchronize effective mtime across `logs_*.sqlite` / `-wal` / `-shm` sibling groups so active WAL writes protect the main DB from partial deletion.
+- fix(recommendation): enforce the `exempt_hours` active modification guard uniformly across all categories (including `Tmp`, `Updater`, `OrphanSession`, and `NodeModules`), fix `NodeModules` being shadowed into `Recommended` by `ItemStatus::Orphan`, and downgrade `BloatedJsonl` (large active Claude transcripts) from `Recommended` to `Optional`.
+- fix(targets): harden Claude orphan project detection to check all session JSONLs before flagging a directory and downgrade orphan projects containing non-empty `memory/` to `Optional`; reclassify active/user-data directories as `Optional` instead of `Recommended` (`opencode/storage`, `opencode/bin`, `zcode/cli/rollout`, `cursor/projects`, `continue/dev_data`, Claude/WorkBuddy/Qoder `file-history`, and unmatched non-tmp DSH workspace session directories).
+- fix(cli,mcp): default non-interactive `ac clean --yes`/`--json` and MCP `cleaner_clean` (without explicit `selectedIds`) to `only_recommended = true` unless `--include-optional` or `onlyRecommended: false` is explicitly passed.
+
 ## 0.4.1
 
 - fix(dsh): support DeepSeek Harness `0.2.3+` / `0.3.0` `connection.admit(facts)` request gate (with scoped `['connection', 'connection.authentication']` injection) alongside legacy `connection.requestRejection(req)`, fixing `HTTP 404` on `/agent-cleaner/api/*` routes after upgrading to DSH `0.3.0`.

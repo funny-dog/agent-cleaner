@@ -5,84 +5,19 @@ use super::{
 use crate::fs_safe::{get_file_size, safe_mtime_ms, DirSizeCache};
 use crate::recommendation::make_item;
 use crate::types::{CleanerContext, ItemStatus, Language, ScanCategory, ScanItem, ScanResult};
+use std::collections::HashMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 pub struct CodexTarget;
 
-fn is_digits(s: &str, len: usize) -> bool {
-    s.len() == len && s.bytes().all(|b| b.is_ascii_digit())
-}
-
-fn scan_sessions(
-    sessions_dir: &Path,
-    items: &mut Vec<ScanItem>,
-    exempt_hours: u64,
-    now_ms: u64,
-    lang: Language,
-) {
-    let Ok(years) = fs::read_dir(sessions_dir) else {
-        return;
-    };
-    for y in years.flatten() {
-        let y_name = y.file_name();
-        let y_str = y_name.to_string_lossy();
-        if !y.path().is_dir() || !is_digits(&y_str, 4) {
-            continue;
-        }
-        let Ok(months) = fs::read_dir(y.path()) else {
-            continue;
-        };
-        for m in months.flatten() {
-            let m_name = m.file_name();
-            let m_str = m_name.to_string_lossy();
-            if !m.path().is_dir() || !is_digits(&m_str, 2) {
-                continue;
-            }
-            let Ok(days) = fs::read_dir(m.path()) else {
-                continue;
-            };
-            for d in days.flatten() {
-                let d_name = d.file_name();
-                let d_str = d_name.to_string_lossy();
-                if !d.path().is_dir() || !is_digits(&d_str, 2) {
-                    continue;
-                }
-                let Ok(files) = fs::read_dir(d.path()) else {
-                    continue;
-                };
-                for f in files.flatten() {
-                    let p = f.path();
-                    let fname = f.file_name();
-                    let fstr = fname.to_string_lossy();
-                    if p.is_file() && fstr.starts_with("rollout-") && fstr.ends_with(".jsonl") {
-                        let size = get_file_size(&p);
-                        let mtime = safe_mtime_ms(&p, now_ms);
-                        let desc = match lang {
-                            Language::Zh => {
-                                format!("Codex 会话滚动日志: {y_str}/{m_str}/{d_str}/{fstr}")
-                            }
-                            Language::En => {
-                                format!("Codex session log: {y_str}/{m_str}/{d_str}/{fstr}")
-                            }
-                        };
-                        items.push(make_item(
-                            "codex",
-                            ScanCategory::Log,
-                            p.to_string_lossy().to_string(),
-                            size,
-                            mtime,
-                            desc,
-                            ItemStatus::Active,
-                            exempt_hours,
-                            now_ms,
-                            lang,
-                        ));
-                    }
-                }
-            }
-        }
+fn sqlite_log_group_key(name: &str) -> Option<&str> {
+    if !name.starts_with("logs_") {
+        return None;
     }
+    name.strip_suffix(".sqlite-wal")
+        .or_else(|| name.strip_suffix(".sqlite-shm"))
+        .or_else(|| name.strip_suffix(".sqlite"))
 }
 
 impl AgentTarget for CodexTarget {
@@ -122,15 +57,16 @@ impl AgentTarget for CodexTarget {
         let codex_dir = ctx.home_dir.join(".codex");
         let mut items: Vec<ScanItem> = Vec::new();
 
-        scan_sessions(
-            &codex_dir.join("sessions"),
-            &mut items,
-            exempt_hours,
-            now_ms,
-            lang,
-        );
+        // NOTE: Do NOT scan `~/.codex/sessions/` as cleanable artifacts!
+        // Those `rollout-*.jsonl` files are active, unarchived conversation histories referenced by
+        // `state_5.sqlite` and `session_index.jsonl`. Removing them breaks resuming chats in Codex
+        // (`failed to resolve rollout path ...: file does not exist`). Only `archived_sessions/` is
+        // scanned (as Optional `Archive`).
 
         if let Ok(entries) = fs::read_dir(&codex_dir) {
+            let mut root_files: Vec<(PathBuf, String, u64, u64)> = Vec::new();
+            let mut sqlite_group_max_mtime: HashMap<String, u64> = HashMap::new();
+
             for entry in entries.flatten() {
                 let p = entry.path();
                 if !p.is_file() {
@@ -139,13 +75,38 @@ impl AgentTarget for CodexTarget {
                 let name = entry.file_name().to_string_lossy().to_string();
                 let size = get_file_size(&p);
                 let mtime = safe_mtime_ms(&p, now_ms);
+                if let Some(group) = sqlite_log_group_key(&name) {
+                    sqlite_group_max_mtime
+                        .entry(group.to_string())
+                        .and_modify(|cur| *cur = (*cur).max(mtime))
+                        .or_insert(mtime);
+                }
+                root_files.push((p, name, size, mtime));
+            }
 
-                if name.ends_with(".log")
-                    || (name.starts_with("logs_")
-                        && (name.ends_with(".sqlite")
-                            || name.ends_with(".sqlite-wal")
-                            || name.ends_with(".sqlite-shm")))
-                {
+            for (p, name, size, mtime) in root_files {
+                if let Some(group) = sqlite_log_group_key(&name) {
+                    // Use the latest mtime across the `.sqlite`/`.sqlite-wal`/`.sqlite-shm` group
+                    // so an active WAL write protects the main DB file from partial deletion.
+                    let effective_mtime =
+                        sqlite_group_max_mtime.get(group).copied().unwrap_or(mtime);
+                    let desc = match lang {
+                        Language::Zh => format!("Codex 根目录日志文件: {name}"),
+                        Language::En => format!("Codex root log file: {name}"),
+                    };
+                    items.push(make_item(
+                        "codex",
+                        ScanCategory::Log,
+                        p.to_string_lossy().to_string(),
+                        size,
+                        effective_mtime,
+                        desc,
+                        ItemStatus::Active,
+                        exempt_hours,
+                        now_ms,
+                        lang,
+                    ));
+                } else if name.ends_with(".log") {
                     let desc = match lang {
                         Language::Zh => format!("Codex 根目录日志文件: {name}"),
                         Language::En => format!("Codex root log file: {name}"),
