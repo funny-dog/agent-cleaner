@@ -113,7 +113,7 @@ jobs:
   desktop-macos:
     needs: changes
     if: needs.changes.outputs.desktop_mac == 'true'
-    runs-on: macos-15
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable

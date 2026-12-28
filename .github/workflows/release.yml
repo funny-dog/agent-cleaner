@@ -84,18 +84,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-15
-            target: aarch64-apple-darwin
+          - os: macos-latest
             platform: darwin
-            arch: arm64
-          - os: macos-15
-            target: x86_64-apple-darwin
-            platform: darwin
-            arch: x64
+            targets: aarch64-apple-darwin,x86_64-apple-darwin
+            cache_key: darwin-desktop
           - os: windows-latest
-            target: x86_64-pc-windows-msvc
             platform: win32
-            arch: x64
+            targets: x86_64-pc-windows-msvc
+            cache_key: x86_64-pc-windows-msvc
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -105,49 +101,59 @@ jobs:
           cache: 'npm'
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.targets }}
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target }}
+          key: ${{ matrix.cache_key }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: npm ci
-      - name: Build macOS desktop bundle
+      - name: Build macOS desktop bundles (arm64 & x64)
         if: runner.os == 'macOS'
         env:
           CI: true
         run: |
           set -euo pipefail
-          for attempt in 1 2; do
-            if npm --workspace=@agent-cleaner/desktop run tauri -- build --target ${{ matrix.target }} --bundles dmg,app; then
-              break
-            fi
-            if [ "$attempt" -eq 2 ]; then
+          mkdir -p dist-artifacts
+          for pair in "aarch64-apple-darwin:arm64" "x86_64-apple-darwin:x64"; do
+            TARGET="${pair%%:*}"
+            ARCH="${pair##*:}"
+            echo "=== Building macOS desktop bundle for $TARGET ($ARCH) ==="
+            for attempt in 1 2; do
+              if npm --workspace=@agent-cleaner/desktop run tauri -- build --target "$TARGET" --bundles dmg,app; then
+                break
+              fi
+              if [ "$attempt" -eq 2 ]; then
+                exit 1
+              fi
+              echo "macOS bundle build for $TARGET failed (attempt $attempt, retrying once in case of transient hdiutil lock)..."
+              sleep 5
+            done
+            BUNDLE_DIR="target/${TARGET}/release/bundle"
+            DMG_FILE=$(find "$BUNDLE_DIR/dmg" -maxdepth 1 -name '*.dmg' -print -quit)
+            if [ -z "$DMG_FILE" ]; then
+              echo "Expected .dmg bundle under $BUNDLE_DIR/dmg"
               exit 1
             fi
-            echo "macOS bundle build failed (attempt $attempt, retrying once in case of transient hdiutil lock)..."
-            sleep 5
+            cp "$DMG_FILE" "dist-artifacts/agent-cleaner-desktop-${{ matrix.platform }}-${ARCH}.dmg"
+            APP_DIR=$(find "$BUNDLE_DIR/macos" -maxdepth 1 -name '*.app' -print -quit)
+            if [ -z "$APP_DIR" ]; then
+              echo "Expected .app bundle under $BUNDLE_DIR/macos"
+              exit 1
+            fi
+            COPYFILE_DISABLE=1 tar -C "$BUNDLE_DIR/macos" -czf "dist-artifacts/agent-cleaner-desktop-${{ matrix.platform }}-${ARCH}.app.tar.gz" "$(basename "$APP_DIR")"
           done
-          mkdir -p dist-artifacts
-          BUNDLE_DIR="target/${{ matrix.target }}/release/bundle"
-          DMG_FILE=$(find "$BUNDLE_DIR/dmg" -maxdepth 1 -name '*.dmg' -print -quit)
-          if [ -z "$DMG_FILE" ]; then
-            echo "Expected .dmg bundle under $BUNDLE_DIR/dmg"
-            exit 1
-          fi
-          cp "$DMG_FILE" "dist-artifacts/agent-cleaner-desktop-${{ matrix.platform }}-${{ matrix.arch }}.dmg"
-          APP_DIR=$(find "$BUNDLE_DIR/macos" -maxdepth 1 -name '*.app' -print -quit)
-          if [ -z "$APP_DIR" ]; then
-            echo "Expected .app bundle under $BUNDLE_DIR/macos"
-            exit 1
-          fi
-          COPYFILE_DISABLE=1 tar -C "$BUNDLE_DIR/macos" -czf "dist-artifacts/agent-cleaner-desktop-${{ matrix.platform }}-${{ matrix.arch }}.app.tar.gz" "$(basename "$APP_DIR")"
-      - name: Build and package macOS CLI
+      - name: Build and package macOS CLIs (arm64 & x64)
         if: runner.os == 'macOS'
         run: |
           set -euo pipefail
-          cargo build --release -p cleaner-cli --target ${{ matrix.target }} --bin agent-cleaner
           mkdir -p dist-artifacts
-          COPYFILE_DISABLE=1 tar -C "target/${{ matrix.target }}/release" -czf "dist-artifacts/agent-cleaner-${{ matrix.platform }}-${{ matrix.arch }}.tar.gz" agent-cleaner
+          for pair in "aarch64-apple-darwin:arm64" "x86_64-apple-darwin:x64"; do
+            TARGET="${pair%%:*}"
+            ARCH="${pair##*:}"
+            echo "=== Building macOS CLI for $TARGET ($ARCH) ==="
+            cargo build --release -p cleaner-cli --target "$TARGET" --bin agent-cleaner
+            COPYFILE_DISABLE=1 tar -C "target/${TARGET}/release" -czf "dist-artifacts/agent-cleaner-${{ matrix.platform }}-${ARCH}.tar.gz" agent-cleaner
+          done
       - name: Build Windows desktop installers
         if: runner.os == 'Windows'
         shell: pwsh
@@ -155,25 +161,26 @@ jobs:
           CI: true
         run: |
           $ErrorActionPreference = 'Stop'
-          npm --workspace=@agent-cleaner/desktop run tauri -- build --target ${{ matrix.target }} --bundles nsis,msi
+          $target = "${{ matrix.targets }}"
+          npm --workspace=@agent-cleaner/desktop run tauri -- build --target $target --bundles nsis,msi
           if ($LASTEXITCODE -ne 0) {
             exit $LASTEXITCODE
           }
           New-Item -ItemType Directory -Force -Path dist-artifacts | Out-Null
-          $bundleDir = "target/${{ matrix.target }}/release/bundle"
+          $bundleDir = "target/$target/release/bundle"
           $nsis = Get-ChildItem -Path "$bundleDir/nsis" -Filter '*-setup.exe' | Select-Object -First 1
           if (-not $nsis) {
             throw "Expected NSIS installer under $bundleDir/nsis"
           }
-          Copy-Item $nsis.FullName "dist-artifacts/agent-cleaner-desktop-${{ matrix.platform }}-${{ matrix.arch }}-setup.exe" -Force
+          Copy-Item $nsis.FullName "dist-artifacts/agent-cleaner-desktop-${{ matrix.platform }}-x64-setup.exe" -Force
           $msi = Get-ChildItem -Path "$bundleDir/msi" -Filter '*.msi' | Select-Object -First 1
           if (-not $msi) {
             throw "Expected MSI installer under $bundleDir/msi"
           }
-          Copy-Item $msi.FullName "dist-artifacts/agent-cleaner-desktop-${{ matrix.platform }}-${{ matrix.arch }}.msi" -Force
+          Copy-Item $msi.FullName "dist-artifacts/agent-cleaner-desktop-${{ matrix.platform }}-x64.msi" -Force
       - uses: actions/upload-artifact@v7
         with:
-          name: desktop-${{ matrix.platform }}-${{ matrix.arch }}
+          name: desktop-${{ matrix.platform }}
           path: dist-artifacts/*
 
   publish-release:
