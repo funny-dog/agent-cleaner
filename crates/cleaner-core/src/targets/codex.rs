@@ -4,7 +4,9 @@ use super::{
 };
 use crate::fs_safe::{get_file_size, safe_mtime_ms, DirSizeCache};
 use crate::recommendation::make_item;
-use crate::types::{CleanerContext, ItemStatus, Language, ScanCategory, ScanItem, ScanResult};
+use crate::types::{
+    CleanRecommendation, CleanerContext, ItemStatus, Language, ScanCategory, ScanItem, ScanResult,
+};
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
@@ -88,13 +90,15 @@ impl AgentTarget for CodexTarget {
                 if let Some(group) = sqlite_log_group_key(&name) {
                     // Use the latest mtime across the `.sqlite`/`.sqlite-wal`/`.sqlite-shm` group
                     // so an active WAL write protects the main DB file from partial deletion.
+                    // Even when older than `exempt_hours`, keep SQLite log databases as Optional
+                    // because Codex may still hold open WAL handles in the background.
                     let effective_mtime =
                         sqlite_group_max_mtime.get(group).copied().unwrap_or(mtime);
                     let desc = match lang {
-                        Language::Zh => format!("Codex 根目录日志文件: {name}"),
-                        Language::En => format!("Codex root log file: {name}"),
+                        Language::Zh => format!("Codex SQLite 日志数据库: {name}"),
+                        Language::En => format!("Codex SQLite log database: {name}"),
                     };
-                    items.push(make_item(
+                    let mut item = make_item(
                         "codex",
                         ScanCategory::Log,
                         p.to_string_lossy().to_string(),
@@ -105,7 +109,17 @@ impl AgentTarget for CodexTarget {
                         exempt_hours,
                         now_ms,
                         lang,
-                    ));
+                    );
+                    if item.recommendation == CleanRecommendation::Recommended {
+                        item.recommendation = CleanRecommendation::Optional;
+                        item.recommendation_reason = lang
+                            .tr(
+                                "Codex SQLite 日志数据库，建议退出 Codex 后连同 -wal/-shm 一并清理，避免破坏活跃连接",
+                                "Codex SQLite log database; quit Codex and clean together with -wal/-shm to avoid corrupting live handles",
+                            )
+                            .to_string();
+                    }
+                    items.push(item);
                 } else if name.ends_with(".log") {
                     let desc = match lang {
                         Language::Zh => format!("Codex 根目录日志文件: {name}"),
@@ -225,8 +239,8 @@ impl AgentTarget for CodexTarget {
             ),
             (
                 codex_dir.join("visualizations"),
-                ScanCategory::Cache,
-                "Codex 生成的可视化产物缓存",
+                ScanCategory::Archive,
+                "Codex 生成的可视化产物（图表与页面）",
                 "Codex generated visualization artifacts",
                 ItemStatus::Active,
                 true,

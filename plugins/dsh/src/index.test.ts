@@ -13,6 +13,7 @@ import {
   ensureBinaryPath,
   extractBinaryFromZip,
   findExistingBinaryPath,
+  isVersionAtLeast,
   PLUGIN_VERSION,
   resolveReleaseAssetName,
 } from './index.js';
@@ -941,12 +942,82 @@ test('findExistingBinaryPath skips npm CLI shims in PATH to avoid recursion', as
     assert.equal(findExistingBinaryPath(), null);
 
     const realBin = path.join(realDir, 'agent-cleaner');
-    await fs.writeFile(realBin, '#!/bin/sh\necho real\n', { mode: 0o755 });
+    await fs.writeFile(realBin, `#!/bin/sh\necho "ac ${PLUGIN_VERSION}"\n`, { mode: 0o755 });
     process.env.PATH = `${shimDir}${path.delimiter}${wrapperDir}${path.delimiter}${realDir}`;
     assert.equal(findExistingBinaryPath(), realBin);
   } finally {
     process.env.HOME = prevHome;
     process.env.PATH = prevPath;
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('findExistingBinaryPath rejects outdated external binaries and downloads matching managed version', async () => {
+  if (process.platform === 'win32') return;
+
+  assert.equal(isVersionAtLeast('0.4.2', '0.4.2'), true);
+  assert.equal(isVersionAtLeast('0.5.0', '0.4.2'), true);
+  assert.equal(isVersionAtLeast('0.3.0', '0.4.2'), false);
+  assert.equal(isVersionAtLeast('0.4.1', '0.4.2'), false);
+  assert.equal(isVersionAtLeast('invalid', '0.4.2'), false);
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'dsh-plugin-stale-bin-'));
+  const tmpHome = path.join(tmpDir, 'home');
+  const localBinDir = path.join(tmpHome, '.local', 'bin');
+  const newerPathDir = path.join(tmpDir, 'newer-bin');
+  await fs.mkdir(localBinDir, { recursive: true });
+  await fs.mkdir(newerPathDir, { recursive: true });
+
+  const prevHome = process.env.HOME;
+  const prevPath = process.env.PATH;
+
+  // Outdated v0.3.0 binary installed in ~/.local/bin/agent-cleaner
+  const staleLocalBin = path.join(localBinDir, 'agent-cleaner');
+  await fs.writeFile(staleLocalBin, '#!/bin/sh\necho "ac 0.3.0"\n', { mode: 0o755 });
+
+  const stubManaged = Buffer.from(
+    `#!/bin/sh\necho "ac ${PLUGIN_VERSION}"\n`,
+    'utf8',
+  );
+  const archive = createTarGz('agent-cleaner', stubManaged);
+  let downloads = 0;
+  const server = http.createServer((_req, res) => {
+    downloads += 1;
+    res.writeHead(200, { 'content-type': 'application/gzip' });
+    res.end(archive);
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const addr = server.address();
+  assert.ok(addr && typeof addr !== 'string');
+  const downloadUrl = `http://127.0.0.1:${addr.port}/agent-cleaner.tar.gz`;
+
+  try {
+    process.env.HOME = tmpHome;
+    process.env.PATH = '';
+
+    // 1. Outdated ~/.local/bin/agent-cleaner (0.3.0 < PLUGIN_VERSION) MUST be rejected
+    assert.equal(findExistingBinaryPath(), null);
+
+    // 2. If a newer binary exists later in PATH, it is selected over the stale ~/.local/bin binary
+    const newerBin = path.join(newerPathDir, 'agent-cleaner');
+    await fs.writeFile(newerBin, `#!/bin/sh\necho "ac ${PLUGIN_VERSION}"\n`, { mode: 0o755 });
+    process.env.PATH = newerPathDir;
+    assert.equal(findExistingBinaryPath(), newerBin);
+
+    // 3. Without a newer binary in PATH, ensureBinaryPath() downloads managed PLUGIN_VERSION
+    process.env.PATH = '';
+    const resolved = await ensureBinaryPath({ downloadUrl });
+    assert.equal(resolved, path.join(tmpHome, '.agent-cleaner', 'bin', 'agent-cleaner'));
+    assert.equal(downloads, 1);
+
+    // 4. Subsequent calls reuse the managed binary without re-downloading
+    assert.equal(findExistingBinaryPath(), resolved);
+    assert.equal(await ensureBinaryPath({ downloadUrl }), resolved);
+    assert.equal(downloads, 1);
+  } finally {
+    process.env.HOME = prevHome;
+    process.env.PATH = prevPath;
+    await new Promise<void>((resolve) => server.close(() => resolve()));
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });

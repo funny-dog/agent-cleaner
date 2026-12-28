@@ -322,15 +322,15 @@ impl EcosystemTarget for GeminiTarget {
             cleanable.push(subitems_entry(
                 root.join("brain"),
                 ScanCategory::Archive,
-                format!("{zh_prefix} 历史 Brain 与产物归档"),
-                format!("{en_prefix} historical brain & artifact archive"),
+                format!("{zh_prefix} 会话 Brain 与产物（含未归档活跃会话，清理前请确认）"),
+                format!("{en_prefix} conversation brain & artifacts (includes active sessions; review before deleting)"),
                 ItemStatus::Cold,
             ));
             cleanable.push(subitems_entry(
                 root.join("conversations"),
                 ScanCategory::Archive,
-                format!("{zh_prefix} 历史会话数据库归档"),
-                format!("{en_prefix} historical conversation archive"),
+                format!("{zh_prefix} 会话数据库（含未归档活跃会话，清理前请确认）"),
+                format!("{en_prefix} conversation databases (includes active sessions; review before deleting)"),
                 ItemStatus::Cold,
             ));
         }
@@ -785,8 +785,8 @@ impl EcosystemTarget for KimiTarget {
             subitems_entry(
                 kimi.join("sessions"),
                 ScanCategory::Archive,
-                "Kimi 历史 CLI 会话归档",
-                "Kimi historical CLI sessions",
+                "Kimi CLI 会话记录（含未归档会话，清理前请确认）",
+                "Kimi CLI sessions (includes active sessions; review before deleting)",
                 ItemStatus::Active,
             ),
             entry(
@@ -834,8 +834,8 @@ impl EcosystemTarget for KimiTarget {
                 (
                     "sessions",
                     ScanCategory::Archive,
-                    "历史会话归档",
-                    "historical sessions archive",
+                    "会话记录（含未归档会话，清理前请确认）",
+                    "sessions (includes active sessions; review before deleting)",
                     ItemStatus::Cold,
                     ScanGranularity::SubItems,
                 ),
@@ -1286,9 +1286,9 @@ impl EcosystemTarget for ZCodeTarget {
             ),
             entry(
                 v2.join("visualizations"),
-                ScanCategory::Cache,
-                "ZCode 可视化产物缓存",
-                "ZCode visualization artifacts",
+                ScanCategory::Archive,
+                "ZCode 生成的可视化产物（清理前请确认）",
+                "ZCode generated visualization artifacts (review before deleting)",
                 ItemStatus::Active,
             ),
             entry(
@@ -1314,9 +1314,9 @@ impl EcosystemTarget for ZCodeTarget {
             ),
             subitems_entry(
                 cli.join("artifacts"),
-                ScanCategory::Cache,
-                "ZCode CLI 产物缓存",
-                "ZCode CLI artifact cache",
+                ScanCategory::Archive,
+                "ZCode CLI 生成产物（清理前请确认）",
+                "ZCode CLI generated artifacts (review before deleting)",
                 ItemStatus::Active,
             ),
             entry(

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.3
+
+- fix(dsh): verify `--version` on external `agent-cleaner` binaries (`~/.local/bin`, `~/.cargo/bin`, `PATH`) before reuse — rejects outdated local binaries older than `PLUGIN_VERSION` (e.g. stale `v0.3.0` CLI) and automatically downloads the matching managed binary into `~/.agent-cleaner/bin/agent-cleaner`, preventing upgraded plugins from silently invoking older unsafe binaries.
+- fix(safety): reclassify user-visible AI generated artifacts (`~/.codex/visualizations`, `~/.zcode/v2/visualizations`, `~/.zcode/cli/artifacts`) from `Cache` (`Recommended`) to `Archive` (`Optional`), downgrade `~/.codex/logs_*.sqlite*` from `Recommended` to `Optional` (while keeping WAL-sibling `Exempt` protection) to avoid breaking live SQLite handles, and clarify Antigravity (`brain`/`conversations`) and Kimi (`sessions`) descriptions to warn that they include unarchived active sessions.
+
 ## 0.4.2
 
 - fix(codex): stop scanning active unarchived Codex sessions (`~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`) as cleanable logs — prevents deleting live chat histories referenced by `state_5.sqlite` / `session_index.jsonl` (only `archived_sessions/` is scanned as `Optional`). Synchronize effective mtime across `logs_*.sqlite` / `-wal` / `-shm` sibling groups so active WAL writes protect the main DB from partial deletion.

@@ -1805,11 +1805,17 @@ fn test_accidental_deletion_guards_across_targets() {
         true,
     );
 
-    // 2. Codex SQLite log group: old main DB + recent WAL => whole group MUST be Exempt
+    // 2. Codex SQLite log groups:
+    //    - old main DB + recent WAL => whole group MUST be Exempt
+    //    - old SQLite log DB with no recent WAL => Optional (never auto-recommended)
     let codex_logs_db = home.join(".codex/logs_2.sqlite");
     let codex_logs_wal = home.join(".codex/logs_2.sqlite-wal");
+    let codex_old_logs_db = home.join(".codex/logs_1.sqlite");
+    let codex_viz = home.join(".codex/visualizations/2026/chart.html");
     write_with_age(&codex_logs_db, b"sqlite-main", true);
     write_with_age(&codex_logs_wal, b"recent-wal-write", false);
+    write_with_age(&codex_old_logs_db, b"old-sqlite-log", true);
+    write_with_age(&codex_viz, b"<html>chart</html>", true);
 
     // 3. Recent Tmp & Updater MUST respect the 24h active guard
     let recent_tmp = home.join(".codex/.tmp/in-flight.tmp");
@@ -1863,14 +1869,18 @@ fn test_accidental_deletion_guards_across_targets() {
     let big_jsonl_path = mixed_claude_dir.join("long-session.jsonl");
     write_with_age(&big_jsonl_path, &big_jsonl, true);
 
-    // 7. OpenCode storage & bin, ZCode rollout, Continue dev_data => Optional
+    // 7. OpenCode storage & bin, ZCode rollout/visualizations/artifacts, Continue dev_data => Optional
     let oc_storage = home.join(".local/share/opencode/storage/session/s1.json");
     let oc_bin = home.join(".local/share/opencode/bin/rust-analyzer");
     let zcode_rollout = home.join(".zcode/cli/rollout/session-1.jsonl");
+    let zcode_viz = home.join(".zcode/v2/visualizations/chart.html");
+    let zcode_art = home.join(".zcode/cli/artifacts/out.txt");
     let continue_dev = home.join(".continue/dev_data/events.jsonl");
     write_with_age(&oc_storage, b"{}", true);
     write_with_age(&oc_bin, b"bin", true);
     write_with_age(&zcode_rollout, b"{}", true);
+    write_with_age(&zcode_viz, b"<html>viz</html>", true);
+    write_with_age(&zcode_art, b"artifact", true);
     write_with_age(&continue_dev, b"{}", true);
 
     // 8. DSH unmatched non-tmp workspace session dir => Optional
@@ -1938,14 +1948,18 @@ fn test_accidental_deletion_guards_across_targets() {
         .iter()
         .any(|i| path_ends_with(&i.path, "-Users-me-codes-real-project")));
 
-    // Orphan with memory, BloatedJsonl, OpenCode storage/bin, ZCode rollout, Continue dev_data,
-    // and DSH unmatched session MUST all be Optional
+    // Orphan with memory, BloatedJsonl, Codex SQLite logs & visualizations, OpenCode storage/bin,
+    // ZCode rollout/visualizations/artifacts, Continue dev_data, and DSH unmatched session MUST all be Optional
     for suffix in [
         "-Users-me-codes-old-with-mem",
         "long-session.jsonl",
+        ".codex/logs_1.sqlite",
+        ".codex/visualizations",
         "opencode/storage",
         "opencode/bin",
         ".zcode/cli/rollout",
+        ".zcode/v2/visualizations",
+        ".zcode/cli/artifacts",
         ".continue/dev_data",
         "--Users-me-weird-path--",
     ] {
@@ -1979,6 +1993,8 @@ fn test_accidental_deletion_guards_across_targets() {
     assert!(codex_active_rollout.exists());
     assert!(codex_logs_db.exists());
     assert!(codex_logs_wal.exists());
+    assert!(codex_old_logs_db.exists());
+    assert!(codex_viz.exists());
     assert!(recent_tmp.exists());
     assert!(recent_scratch.exists());
     assert!(recent_updater.exists());
@@ -1987,6 +2003,8 @@ fn test_accidental_deletion_guards_across_targets() {
     assert!(oc_storage.exists());
     assert!(oc_bin.exists());
     assert!(zcode_rollout.exists());
+    assert!(zcode_viz.exists());
+    assert!(zcode_art.exists());
     assert!(continue_dev.exists());
     assert!(dsh_unmatched.exists());
 }

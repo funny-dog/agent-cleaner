@@ -2,7 +2,7 @@
  * DeepSeek Harness (DSH) Cordis plugin for agent-cleaner.
  * Exposes headless Cordis Tools and HTTP bridge routes backed by the `agent-cleaner` binary.
  */
-import { execFile, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, statfsSync, writeFileSync, } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -33,7 +33,7 @@ function readPluginVersion() {
     catch {
         // ignore and fallback
     }
-    return '0.4.1';
+    return '0.4.3';
 }
 export const PLUGIN_VERSION = readPluginVersion();
 export const name = 'agent-cleaner';
@@ -112,15 +112,106 @@ export function isNativeBinaryCandidate(filePath) {
     }
     return true;
 }
-function findInPath(binName) {
+const binaryVersionCache = new Map();
+export function parseSemver(raw) {
+    const match = raw.match(/v?(\d+)\.(\d+)\.(\d+)/i);
+    if (!match)
+        return null;
+    const major = Number.parseInt(match[1], 10);
+    const minor = Number.parseInt(match[2], 10);
+    const patch = Number.parseInt(match[3], 10);
+    if (!Number.isFinite(major) || !Number.isFinite(minor) || !Number.isFinite(patch)) {
+        return null;
+    }
+    return [major, minor, patch];
+}
+export function isVersionAtLeast(actual, minimum) {
+    const a = parseSemver(actual);
+    const b = parseSemver(minimum);
+    if (!a || !b)
+        return false;
+    if (a[0] !== b[0])
+        return a[0] > b[0];
+    if (a[1] !== b[1])
+        return a[1] > b[1];
+    return a[2] >= b[2];
+}
+export function probeBinaryVersion(filePath) {
+    let resolved = filePath;
+    try {
+        resolved = realpathSync(filePath);
+    }
+    catch {
+        // keep original path if realpath fails
+    }
+    let st;
+    try {
+        st = statSync(resolved);
+    }
+    catch {
+        return null;
+    }
+    const cached = binaryVersionCache.get(resolved);
+    if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+        return cached.version;
+    }
+    let version = null;
+    try {
+        const stdout = execFileSync(filePath, ['--version'], {
+            encoding: 'utf8',
+            timeout: 5_000,
+            stdio: ['ignore', 'pipe', 'pipe'],
+            windowsHide: true,
+        });
+        const parsed = parseSemver(stdout);
+        if (parsed) {
+            version = `${parsed[0]}.${parsed[1]}.${parsed[2]}`;
+        }
+    }
+    catch {
+        version = null;
+    }
+    binaryVersionCache.set(resolved, { mtimeMs: st.mtimeMs, size: st.size, version });
+    return version;
+}
+function collectExternalCandidates(binName) {
+    const home = os.homedir();
+    const candidates = [
+        path.join(home, '.local', 'bin', binName),
+        path.join(home, '.cargo', 'bin', binName),
+    ];
     const pathEnv = process.env.PATH ?? '';
     for (const rawDir of pathEnv.split(path.delimiter)) {
         const dir = rawDir.trim().replace(/^"|"$/g, '');
         if (!dir)
             continue;
-        const candidate = path.join(dir, binName);
-        if (isNativeBinaryCandidate(candidate))
-            return candidate;
+        candidates.push(path.join(dir, binName));
+    }
+    const seen = new Set();
+    const unique = [];
+    for (const candidate of candidates) {
+        if (!isNativeBinaryCandidate(candidate))
+            continue;
+        let key = candidate;
+        try {
+            key = realpathSync(candidate);
+        }
+        catch {
+            // keep lexical path if realpath fails
+        }
+        if (seen.has(key))
+            continue;
+        seen.add(key);
+        unique.push(candidate);
+    }
+    return unique;
+}
+function findFirstOutdatedExternalBinary() {
+    for (const candidate of collectExternalCandidates(binaryFilename())) {
+        const version = probeBinaryVersion(candidate);
+        if (!version || !isVersionAtLeast(version, PLUGIN_VERSION)) {
+            return { path: candidate, version };
+        }
     }
     return null;
 }
@@ -142,7 +233,6 @@ export function findExistingBinaryPath(configured) {
     if (configured)
         return configured;
     const binName = binaryFilename();
-    const home = os.homedir();
     const managed = managedBinaryPath();
     if (isNativeBinaryCandidate(managed)) {
         if (readManagedBinaryVersion() === PLUGIN_VERSION) {
@@ -150,15 +240,16 @@ export function findExistingBinaryPath(configured) {
         }
         return null;
     }
-    const candidates = [
-        path.join(home, '.local', 'bin', binName),
-        path.join(home, '.cargo', 'bin', binName),
-    ];
-    for (const candidate of candidates) {
-        if (isNativeBinaryCandidate(candidate))
+    // Only reuse an external CLI binary (~/.local/bin, ~/.cargo/bin, PATH) if its reported
+    // version is >= PLUGIN_VERSION. Otherwise skip it so ensureBinaryPath() downloads a
+    // matching managed binary instead of silently executing a stale/unsafe older version.
+    for (const candidate of collectExternalCandidates(binName)) {
+        const version = probeBinaryVersion(candidate);
+        if (version && isVersionAtLeast(version, PLUGIN_VERSION)) {
             return candidate;
+        }
     }
-    return findInPath(binName);
+    return null;
 }
 export function extractBinaryFromTarGz(gzBuffer, targetFileName) {
     const tar = gunzipSync(gzBuffer);
@@ -305,8 +396,12 @@ async function downloadAndInstallBinary(destPath, config) {
         }
     }
     if (!archiveBuffer) {
-        throw new Error(`Failed to download agent-cleaner binary automatically (${errors.join('; ')}). ` +
-            `Set plugin config "binaryPath" or install agent-cleaner into PATH.`);
+        const stale = findFirstOutdatedExternalBinary();
+        const staleHint = stale
+            ? ` Found outdated local binary at ${stale.path} (${stale.version ? `v${stale.version}` : 'unknown version'} < v${PLUGIN_VERSION}), skipped for safety.`
+            : '';
+        throw new Error(`Failed to download agent-cleaner binary automatically (${errors.join('; ')}).${staleHint} ` +
+            `Upgrade your local agent-cleaner binary to >= v${PLUGIN_VERSION} or configure "binaryPath".`);
     }
     const tmpPath = `${destPath}.tmp-${process.pid}-${Date.now()}`;
     try {
