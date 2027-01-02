@@ -23,10 +23,15 @@ impl AgentTarget for OpenCodeTarget {
         ]
     }
 
-    fn scan(&self, ctx: &CleanerContext, exempt_hours: u64, lang: Language) -> ScanResult {
+    fn scan_with_cache(
+        &self,
+        ctx: &CleanerContext,
+        exempt_hours: u64,
+        lang: Language,
+        cache: &mut DirSizeCache,
+    ) -> ScanResult {
         let now_ms = ctx.now();
         let usage_dirs = self.claimed_dirs(ctx);
-        let mut cache = DirSizeCache::new();
         cache.index_roots(&usage_dirs);
 
         let dot_dir = ctx.home_dir.join(".opencode");
@@ -56,6 +61,13 @@ impl AgentTarget for OpenCodeTarget {
                 ScanCategory::Log,
                 "OpenCode 运行日志",
                 "OpenCode application logs",
+                false,
+            ),
+            (
+                share_dir.join("tool-output"),
+                ScanCategory::Cache,
+                "OpenCode 工具输出落盘缓存 (tool-output)",
+                "OpenCode tool output disk cache",
                 false,
             ),
             (
@@ -97,7 +109,7 @@ impl AgentTarget for OpenCodeTarget {
             if subitems {
                 push_subitems_or_dir(
                     &mut items,
-                    &mut cache,
+                    cache,
                     "opencode",
                     &dir,
                     category,
@@ -111,7 +123,7 @@ impl AgentTarget for OpenCodeTarget {
             } else {
                 push_dir_item_cached(
                     &mut items,
-                    &mut cache,
+                    cache,
                     "opencode",
                     &dir,
                     category,
@@ -173,7 +185,7 @@ impl AgentTarget for OpenCodeTarget {
                 if subitems {
                     push_subitems_or_dir(
                         &mut items,
-                        &mut cache,
+                        cache,
                         "opencode",
                         &win_root.join(sub),
                         category,
@@ -187,7 +199,7 @@ impl AgentTarget for OpenCodeTarget {
                 } else {
                     push_dir_item_cached(
                         &mut items,
-                        &mut cache,
+                        cache,
                         "opencode",
                         &win_root.join(sub),
                         category,

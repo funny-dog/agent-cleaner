@@ -2,6 +2,11 @@ export type Lang = 'zh' | 'en';
 export type Recommendation = 'recommended' | 'optional' | 'exempt';
 export type TabKey = 'scan' | 'mcp' | 'doctor' | 'trash' | 'settings';
 
+export interface ActiveAgentProgress {
+  agent: string;
+  partialBytes: number;
+}
+
 export interface ScanProgress {
   active: boolean;
   completed: number;
@@ -9,6 +14,14 @@ export interface ScanProgress {
   agent: string;
   currentBytes: number;
   updatedAt?: number;
+  scanId?: number;
+  sequence?: number;
+  phase?: 'started' | 'update' | 'finished';
+  completedAgents?: ScanResult[];
+  activeAgents?: ActiveAgentProgress[];
+  accumulatedDiskBytes?: number;
+  accumulatedReclaimableBytes?: number;
+  accumulatedRecommendedBytes?: number;
 }
 
 export interface CleanerConfig {

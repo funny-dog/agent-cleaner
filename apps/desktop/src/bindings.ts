@@ -7,6 +7,7 @@ import type { InvokeOptions } from "@tauri-apps/api/core";
 export const commands = {
 	getOverview: (options: ScanOptions_Deserialize | null, force: boolean | null, _options?: InvokeOptions) => typedError<OverviewReport_Serialize, string>(__TAURI_INVOKE("get_overview", { options, force }, _options)),
 	getScanProgress: (options?: InvokeOptions) => typedError<ScanProgress | null, string>(__TAURI_INVOKE("get_scan_progress", undefined, options)),
+	getScanStream: (options?: InvokeOptions) => typedError<ScanStreamEvent | null, string>(__TAURI_INVOKE("get_scan_stream", undefined, options)),
 	/**  Disk space of the volume that holds the user's home directory. */
 	getDiskSpace: (options?: InvokeOptions) => typedError<DiskSpace, string>(__TAURI_INVOKE("get_disk_space", undefined, options)),
 	scan: (options: ScanOptions_Deserialize | null, _options?: InvokeOptions) => typedError<ScanResult[], string>(__TAURI_INVOKE("scan", { options }, _options)),
@@ -37,6 +38,11 @@ export const commands = {
 };
 
 /* Types */
+export type ActiveAgentProgress = {
+	agent: string,
+	partialBytes: number | null,
+};
+
 export type BackupEntry = {
 	id: string,
 	originalPath: string,
@@ -374,6 +380,22 @@ export type ScanResult = {
 	diskUsageBytes: number | null,
 	scannedAt: number | null,
 };
+
+export type ScanStreamEvent = {
+	scanId: number | null,
+	sequence: number | null,
+	phase: ScanStreamPhase,
+	completed: number,
+	total: number,
+	currentAgent: string,
+	completedAgents: ScanResult[],
+	activeAgents: ActiveAgentProgress[],
+	accumulatedDiskBytes: number | null,
+	accumulatedReclaimableBytes: number | null,
+	accumulatedRecommendedBytes: number | null,
+};
+
+export type ScanStreamPhase = "started" | "update" | "finished";
 
 export type TrashItem = {
 	id: string,

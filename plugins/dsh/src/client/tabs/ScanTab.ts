@@ -1,13 +1,54 @@
 import React from 'react';
 import type { Dict } from '../i18n.js';
 import { AGENT_COLORS } from '../styles.js';
-import type { Lang, Recommendation, RunActionFn, ScanItem, ScanResult } from '../types.js';
+import type {
+  ActiveAgentProgress,
+  Lang,
+  Recommendation,
+  RunActionFn,
+  ScanItem,
+  ScanResult,
+} from '../types.js';
 import { agentLabel, formatBytes, ICONS, recBadge, SvgIcon } from '../utils.js';
+
+type StreamFramePos = 'none' | 'single' | 'top' | 'middle' | 'bottom';
+
+function resolveFramePos(
+  index: number,
+  ids: readonly string[],
+  highlighted: ReadonlySet<string>,
+): StreamFramePos {
+  if (highlighted.size === 0 || index < 0 || index >= ids.length || !highlighted.has(ids[index]!)) {
+    return 'none';
+  }
+  const prev = index > 0 && highlighted.has(ids[index - 1]!);
+  const next = index + 1 < ids.length && highlighted.has(ids[index + 1]!);
+  if (!prev && !next) return 'single';
+  if (!prev && next) return 'top';
+  if (prev && next) return 'middle';
+  return 'bottom';
+}
+
+const SKELETON_ROWS = [
+  { w1: '42%', w2: '66%', w3: '56px' },
+  { w1: '36%', w2: '58%', w3: '48px' },
+  { w1: '48%', w2: '72%', w3: '62px' },
+  { w1: '34%', w2: '54%', w3: '44px' },
+  { w1: '40%', w2: '62%', w3: '52px' },
+  { w1: '30%', w2: '50%', w3: '46px' },
+];
 
 export interface ScanTabProps {
   t: Dict;
   lang: Lang;
   loading: boolean;
+  isStreaming: boolean;
+  showSkeleton: boolean;
+  streamCompleted: number;
+  streamTotal: number;
+  activeAgents: ActiveAgentProgress[];
+  highlightedItemIds: ReadonlySet<string>;
+  settlingFading: boolean;
   busy: boolean;
   exemptHours: number;
   agents: ScanResult[];
@@ -40,6 +81,13 @@ export function ScanTab(props: ScanTabProps) {
     t,
     lang,
     loading,
+    isStreaming,
+    showSkeleton,
+    streamCompleted,
+    streamTotal,
+    activeAgents,
+    highlightedItemIds,
+    settlingFading,
     busy,
     exemptHours,
     agents,
@@ -69,11 +117,89 @@ export function ScanTab(props: ScanTabProps) {
 
   const normPath = (p: string) => p.replace(/\\/g, '/').toLowerCase();
   const ignoredSet = new Set(ignoredPaths.map(normPath));
+  const qLower = searchQuery.trim().toLowerCase();
+  const visibleActiveAgents = isStreaming
+    ? activeAgents.filter((a) => {
+        if (agentFilter !== 'all' && a.agent !== agentFilter) return false;
+        if (qLower && !a.agent.toLowerCase().includes(qLower) && !agentLabel(a.agent).toLowerCase().includes(qLower)) {
+          return false;
+        }
+        return true;
+      })
+    : [];
+  const activeAgentIds = visibleActiveAgents.map((a) => a.agent);
+  const activeAgentSet = new Set(activeAgentIds);
+  const itemIds = visibleItems.map((it) => it.id);
+  const streamPct =
+    streamTotal > 0 ? Math.min(100, Math.round((streamCompleted / streamTotal) * 100)) : 0;
 
   return React.createElement(
     'div',
     { style: { display: 'flex', flexDirection: 'column', gap: 10 } },
-    agents.length > 0 &&
+    isStreaming &&
+      React.createElement(
+        'div',
+        { className: 'ac-stream-banner', role: 'status', 'aria-live': 'polite' },
+        React.createElement(
+          'div',
+          { style: { display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 } },
+          React.createElement('span', {
+            style: {
+              width: 7,
+              height: 7,
+              borderRadius: 999,
+              background: 'var(--ac-accent-strong)',
+              flexShrink: 0,
+            },
+          }),
+          React.createElement(
+            'span',
+            {
+              className: 'ac-num',
+              style: {
+                color: 'var(--ac-accent-strong)',
+                fontWeight: 600,
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+              },
+            },
+            t.streamLiveProgress(streamCompleted, streamTotal, activeAgents.length),
+          ),
+        ),
+        React.createElement(
+          'div',
+          { style: { display: 'flex', alignItems: 'center', gap: 8, width: 150, flexShrink: 0 } },
+          React.createElement(
+            'div',
+            {
+              style: {
+                flex: 1,
+                height: 6,
+                borderRadius: 999,
+                background: 'var(--ac-track-bg)',
+                overflow: 'hidden',
+              },
+            },
+            React.createElement('div', {
+              style: {
+                width: `${Math.max(5, streamPct)}%`,
+                height: '100%',
+                borderRadius: 999,
+                background: 'var(--ac-accent-strong)',
+                transition: 'width 150ms ease-out',
+              },
+            }),
+          ),
+          React.createElement(
+            'span',
+            { className: 'ac-num', style: { fontSize: 11, color: 'var(--ac-accent-strong)' } },
+            `${streamPct}%`,
+          ),
+        ),
+      ),
+
+    (agents.length > 0 || diskBreakdownAgents.length > 0) &&
       React.createElement(
         'div',
         { className: 'ac-card' },
@@ -89,7 +215,11 @@ export function ScanTab(props: ScanTabProps) {
             },
           },
           React.createElement('span', null, t.breakdownTitle),
-          React.createElement('span', { className: 'ac-num' }, formatBytes(totalDisk)),
+          React.createElement(
+            'span',
+            { className: 'ac-num' },
+            `${formatBytes(totalDisk)}${isStreaming ? '+' : ''}`,
+          ),
         ),
         React.createElement(
           'div',
@@ -339,121 +469,290 @@ export function ScanTab(props: ScanTabProps) {
       ),
     ),
 
-    // Item List
+    // Item List (Stage 1 static skeleton + cursor pill | Stage 2/3 inline continuous-row frames)
     React.createElement(
       'div',
-      { style: { display: 'flex', flexDirection: 'column', gap: 6 } },
-      visibleItems.map((it) => {
-        const checked = selectedIds.has(it.id);
-        return React.createElement(
-          'label',
-          {
-            key: it.id,
-            className: 'ac-card ac-row-card',
-            style: {
-              borderColor: checked ? 'var(--ac-accent)' : undefined,
-              opacity: it.recommendation === 'exempt' && !checked ? 0.72 : 1,
-            },
-          },
-          React.createElement('input', {
-            type: 'checkbox',
-            className: 'ac-checkbox',
-            checked,
-            onChange: () => toggleItem(it.id),
-          }),
-          React.createElement(
+      { className: 'ac-list-panel' },
+      showSkeleton
+        ? React.createElement(
             'div',
-            { style: { flex: 1, minWidth: 0 } },
-            React.createElement(
-              'div',
-              {
-                style: {
-                  display: 'flex',
-                  flexWrap: 'wrap',
-                  alignItems: 'center',
-                  gap: 6,
-                  fontSize: 12,
-                  fontWeight: 600,
-                },
-              },
-              recBadge(it.recommendation, t),
+            { className: 'ac-skeleton-wrap', role: 'status', 'aria-live': 'polite' },
+            SKELETON_ROWS.map((row, idx) =>
               React.createElement(
-                'span',
-                {
-                  className: 'ac-pill',
-                  style: { background: 'var(--ac-info-bg)', color: 'var(--ac-info-text)' },
-                },
-                agentLabel(it.agent),
+                'div',
+                { key: idx, className: 'ac-skeleton-row' },
+                React.createElement('div', {
+                  style: {
+                    width: 16,
+                    height: 16,
+                    borderRadius: 5,
+                    background: 'var(--ac-track-bg)',
+                    opacity: 0.7,
+                    flexShrink: 0,
+                  },
+                }),
+                React.createElement(
+                  'div',
+                  { style: { flex: 1, display: 'flex', flexDirection: 'column', gap: 7 } },
+                  React.createElement('div', { className: 'ac-skeleton-bar', style: { width: row.w1 } }),
+                  React.createElement('div', {
+                    className: 'ac-skeleton-bar',
+                    style: { width: row.w2, height: 9, opacity: 0.5 },
+                  }),
+                ),
+                React.createElement('div', {
+                  className: 'ac-skeleton-bar',
+                  style: { width: row.w3, flexShrink: 0 },
+                }),
               ),
-              React.createElement('span', null, it.description),
             ),
             React.createElement(
               'div',
-              { style: { fontSize: 11, color: 'var(--ac-text-secondary)', marginTop: 4 } },
-              it.recommendationReason,
+              { className: 'ac-cursor-pill-wrap', 'aria-hidden': 'true' },
+              React.createElement(
+                'div',
+                { className: 'ac-cursor-pill' },
+                React.createElement(
+                  'svg',
+                  { width: 13, height: 15, viewBox: '0 0 13 15', fill: 'none', style: { flexShrink: 0 } },
+                  React.createElement('path', {
+                    d: 'M1.2 1.1L11.6 7.1L6.6 8.6L4.5 13.7L1.2 1.1Z',
+                    fill: 'var(--ac-accent-strong)',
+                    stroke: 'var(--ac-on-accent)',
+                    strokeWidth: 1.2,
+                    strokeLinejoin: 'round',
+                  }),
+                ),
+                React.createElement(
+                  'div',
+                  { className: 'ac-cursor-pill-tag' },
+                  React.createElement('span', {
+                    style: {
+                      width: 5,
+                      height: 5,
+                      borderRadius: 999,
+                      background: 'var(--ac-on-accent)',
+                      opacity: 0.9,
+                    },
+                  }),
+                  t.streamSkeletonPill,
+                ),
+              ),
             ),
-            React.createElement(
-              'div',
-              {
-                className: 'ac-num',
-                style: {
-                  fontSize: 11,
-                  color: 'var(--ac-text-muted)',
-                  marginTop: 3,
-                  wordBreak: 'break-all',
+          )
+        : [
+            ...visibleActiveAgents.map((active, idx) => {
+              const framePos = resolveFramePos(idx, activeAgentIds, activeAgentSet);
+              return React.createElement(
+                'div',
+                {
+                  key: `active:${active.agent}`,
+                  'data-frame': framePos,
+                  className: 'ac-stream-list-row ac-stream-dashed',
                 },
-              },
-              it.path,
-            ),
-          ),
-          React.createElement(
-            'div',
-            {
-              style: {
-                display: 'flex',
-                flexDirection: 'column',
-                alignItems: 'flex-end',
-                gap: 6,
-                flexShrink: 0,
-              },
-            },
-            React.createElement(
-              'div',
-              {
-                className: 'ac-num',
-                style: { fontSize: 12, fontWeight: 600, whiteSpace: 'nowrap' },
-              },
-              formatBytes(it.sizeBytes),
-            ),
-            React.createElement(
-              'button',
-              {
-                type: 'button',
-                className: 'ac-btn ac-btn-ghost',
-                style: { minHeight: 26, padding: '3px 8px', fontSize: 11 },
-                disabled: busy || ignoredSet.has(normPath(it.path)),
-                onClick: (e: any) => {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  void runAction(t.labelIgnorePath, '/agent-cleaner/api/config', {
-                    action: 'ignore_path',
-                    pattern: it.path,
-                  });
+                React.createElement('span', {
+                  'aria-hidden': 'true',
+                  style: {
+                    width: 8,
+                    height: 8,
+                    marginTop: 5,
+                    borderRadius: 999,
+                    background: 'var(--ac-accent-strong)',
+                    flexShrink: 0,
+                  },
+                }),
+                React.createElement(
+                  'div',
+                  { style: { flex: 1, minWidth: 0 } },
+                  React.createElement(
+                    'div',
+                    {
+                      style: {
+                        display: 'flex',
+                        flexWrap: 'wrap',
+                        alignItems: 'center',
+                        gap: 6,
+                        fontSize: 12,
+                        fontWeight: 600,
+                      },
+                    },
+                    React.createElement(
+                      'span',
+                      {
+                        className: 'ac-pill',
+                        style: { background: 'var(--ac-accent-soft)', color: 'var(--ac-accent-strong)' },
+                      },
+                      t.streamActiveBadge,
+                    ),
+                    React.createElement(
+                      'span',
+                      { style: { color: 'var(--ac-accent-strong)' } },
+                      agentLabel(active.agent),
+                    ),
+                    React.createElement(
+                      'span',
+                      { style: { fontWeight: 400, color: 'var(--ac-text-secondary)' } },
+                      t.streamScanningRow,
+                    ),
+                  ),
+                ),
+                React.createElement(
+                  'div',
+                  {
+                    className: 'ac-num',
+                    style: {
+                      fontSize: 12,
+                      fontWeight: 600,
+                      whiteSpace: 'nowrap',
+                      color: 'var(--ac-accent-strong)',
+                    },
+                  },
+                  active.partialBytes > 0 ? `${formatBytes(active.partialBytes)}+` : '--',
+                ),
+              );
+            }),
+
+            ...visibleItems.map((it, idx) => {
+              const checked = selectedIds.has(it.id);
+              const framePos = resolveFramePos(idx, itemIds, highlightedItemIds);
+              const isHighlighted = framePos !== 'none';
+              return React.createElement(
+                'label',
+                {
+                  key: it.id,
+                  'data-frame': framePos,
+                  className: `ac-stream-list-row${isHighlighted ? ' ac-stream-solid' : ''}${
+                    isHighlighted && settlingFading ? ' ac-stream-fading' : ''
+                  }`,
+                  style: {
+                    background: !isHighlighted && checked ? 'var(--ac-accent-soft)' : undefined,
+                    opacity: it.recommendation === 'exempt' && !checked ? 0.72 : 1,
+                  },
                 },
-              },
-              React.createElement(SvgIcon, { size: 12, paths: ICONS.shield }),
-              ignoredSet.has(normPath(it.path)) ? t.ignoredBadge : t.ignorePath,
-            ),
-          ),
-        );
-      }),
-      !loading &&
-        visibleItems.length === 0 &&
-        React.createElement(
-          'div',
-          { className: 'ac-card', style: { textAlign: 'center', fontSize: 12, color: 'var(--ac-text-muted)' } },
-          t.noItems,
-        ),
+                React.createElement('input', {
+                  type: 'checkbox',
+                  className: 'ac-checkbox',
+                  checked,
+                  onChange: () => toggleItem(it.id),
+                }),
+                React.createElement(
+                  'div',
+                  { style: { flex: 1, minWidth: 0 } },
+                  React.createElement(
+                    'div',
+                    {
+                      style: {
+                        display: 'flex',
+                        flexWrap: 'wrap',
+                        alignItems: 'center',
+                        gap: 6,
+                        fontSize: 12,
+                        fontWeight: 600,
+                      },
+                    },
+                    recBadge(it.recommendation, t),
+                    React.createElement(
+                      'span',
+                      {
+                        className: 'ac-pill',
+                        style: { background: 'var(--ac-info-bg)', color: 'var(--ac-info-text)' },
+                      },
+                      agentLabel(it.agent),
+                    ),
+                    isHighlighted &&
+                      !settlingFading &&
+                      React.createElement(
+                        'span',
+                        {
+                          className: 'ac-pill',
+                          style: {
+                            background: 'var(--ac-accent-soft)',
+                            color: 'var(--ac-accent-strong)',
+                            fontSize: 10,
+                            padding: '1px 7px',
+                          },
+                        },
+                        t.streamUpdatedBadge,
+                      ),
+                    React.createElement('span', null, it.description),
+                  ),
+                  React.createElement(
+                    'div',
+                    { style: { fontSize: 11, color: 'var(--ac-text-secondary)', marginTop: 4 } },
+                    it.recommendationReason,
+                  ),
+                  React.createElement(
+                    'div',
+                    {
+                      className: 'ac-num',
+                      style: {
+                        fontSize: 11,
+                        color: 'var(--ac-text-muted)',
+                        marginTop: 3,
+                        wordBreak: 'break-all',
+                      },
+                    },
+                    it.path,
+                  ),
+                ),
+                React.createElement(
+                  'div',
+                  {
+                    style: {
+                      display: 'flex',
+                      flexDirection: 'column',
+                      alignItems: 'flex-end',
+                      gap: 6,
+                      flexShrink: 0,
+                    },
+                  },
+                  React.createElement(
+                    'div',
+                    {
+                      className: 'ac-num',
+                      style: { fontSize: 12, fontWeight: 600, whiteSpace: 'nowrap' },
+                    },
+                    formatBytes(it.sizeBytes),
+                  ),
+                  React.createElement(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'ac-btn ac-btn-ghost',
+                      style: { minHeight: 26, padding: '3px 8px', fontSize: 11 },
+                      disabled: busy || ignoredSet.has(normPath(it.path)),
+                      onClick: (e: any) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        void runAction(t.labelIgnorePath, '/agent-cleaner/api/config', {
+                          action: 'ignore_path',
+                          pattern: it.path,
+                        });
+                      },
+                    },
+                    React.createElement(SvgIcon, { size: 12, paths: ICONS.shield }),
+                    ignoredSet.has(normPath(it.path)) ? t.ignoredBadge : t.ignorePath,
+                  ),
+                ),
+              );
+            }),
+
+            !loading &&
+              visibleItems.length === 0 &&
+              React.createElement(
+                'div',
+                {
+                  key: 'empty',
+                  style: {
+                    padding: '32px 16px',
+                    textAlign: 'center',
+                    fontSize: 12,
+                    color: 'var(--ac-text-muted)',
+                  },
+                },
+                t.noItems,
+              ),
+          ],
     ),
   );
 }

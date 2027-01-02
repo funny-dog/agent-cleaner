@@ -159,6 +159,45 @@ pub struct ScanProgress {
     pub current_bytes: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum ScanStreamPhase {
+    Started,
+    Update,
+    Finished,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveAgentProgress {
+    pub agent: String,
+    #[specta(type = f64)]
+    pub partial_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanStreamEvent {
+    #[specta(type = f64)]
+    pub scan_id: u64,
+    #[specta(type = f64)]
+    pub sequence: u64,
+    pub phase: ScanStreamPhase,
+    #[specta(type = u32)]
+    pub completed: usize,
+    #[specta(type = u32)]
+    pub total: usize,
+    pub current_agent: String,
+    pub completed_agents: Vec<ScanResult>,
+    pub active_agents: Vec<ActiveAgentProgress>,
+    #[specta(type = f64)]
+    pub accumulated_disk_bytes: u64,
+    #[specta(type = f64)]
+    pub accumulated_reclaimable_bytes: u64,
+    #[specta(type = f64)]
+    pub accumulated_recommended_bytes: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ScanOptions {

@@ -15,6 +15,10 @@ export declare function findExistingBinaryPath(configured?: string): string | nu
 export declare function extractBinaryFromTarGz(gzBuffer: Buffer, targetFileName: string): Buffer;
 export declare function extractBinaryFromZip(zipBuffer: Buffer, targetFileName: string): Buffer;
 export declare function ensureBinaryPath(config?: DshPluginConfig): Promise<string>;
+export interface ActiveAgentProgress {
+    agent: string;
+    partialBytes: number;
+}
 export interface ScanProgressState {
     active: boolean;
     completed: number;
@@ -22,6 +26,14 @@ export interface ScanProgressState {
     agent: string;
     currentBytes: number;
     updatedAt: number;
+    scanId?: number;
+    sequence?: number;
+    phase?: 'started' | 'update' | 'finished';
+    completedAgents?: unknown[];
+    activeAgents?: ActiveAgentProgress[];
+    accumulatedDiskBytes?: number;
+    accumulatedReclaimableBytes?: number;
+    accumulatedRecommendedBytes?: number;
 }
 export declare function resolveSpawnSpec(binaryPath: string, args: string[], platform?: NodeJS.Platform): {
     command: string;

@@ -15,6 +15,7 @@ import {
   type DiskSpace,
   type OverviewReport_Serialize,
   type ScanProgress,
+  type ScanStreamEvent,
 } from '../../bindings';
 import { agentLabel, formatBytes, isDiskLow } from '../../utils/format';
 import {
@@ -31,6 +32,7 @@ export function TrayView() {
   const [exemptHours, setExemptHours] = useState<number>(24);
   const [overview, setOverview] = useState<OverviewReport_Serialize | null>(null);
   const [scanProgress, setScanProgress] = useState<ScanProgress | null>(null);
+  const [liveRecBytes, setLiveRecBytes] = useState<number | null>(null);
   const [disk, setDisk] = useState<DiskSpace | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -74,6 +76,7 @@ export function TrayView() {
     } finally {
       setLoading(false);
       setScanProgress(null);
+      setLiveRecBytes(null);
     }
   };
 
@@ -127,6 +130,13 @@ export function TrayView() {
     const unlistenProgress = listen<ScanProgress>('cleaner://scan-progress', (e) => {
       setScanProgress(e.payload);
     });
+    const unlistenStream = listen<ScanStreamEvent>('cleaner://scan-stream', (e) => {
+      if (e.payload.phase === 'update') {
+        setLiveRecBytes(e.payload.accumulatedRecommendedBytes ?? 0);
+      } else if (e.payload.phase === 'finished') {
+        setLiveRecBytes(null);
+      }
+    });
     const unlistenTrayOpened = listen('cleaner://tray-opened', () => {
       setNotice(null);
       void (async () => {
@@ -155,6 +165,7 @@ export function TrayView() {
       void unlistenOverview.then((fn) => fn());
       void unlistenConfig.then((fn) => fn());
       void unlistenProgress.then((fn) => fn());
+      void unlistenStream.then((fn) => fn());
       void unlistenTrayOpened.then((fn) => fn());
     };
     // Mount-only: reuse cached overview across language switches.
@@ -271,7 +282,11 @@ export function TrayView() {
           <div className="panel border-accent/20 p-3">
             <div className="text-[11px] font-medium text-muted">{t.recClean}</div>
             <div className="mt-1.5 text-xl font-medium tracking-[-0.02em] text-accent-strong tabular-nums">
-              {summary ? formatBytes(summary.recommendedBytes) : '--'}
+              {loading && liveRecBytes !== null
+                ? `${formatBytes(liveRecBytes)}+`
+                : summary
+                  ? formatBytes(summary.recommendedBytes)
+                  : '--'}
             </div>
           </div>
           <div className="panel p-3">

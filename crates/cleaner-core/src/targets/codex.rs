@@ -35,6 +35,7 @@ impl AgentTarget for CodexTarget {
                 .join("Library/Application Support/com.openai.codex"),
             ctx.home_dir.join("Library/Caches/Codex"),
             ctx.home_dir.join("Library/Caches/com.openai.codex"),
+            ctx.home_dir.join("Library/Caches/com.openai.sky.app"),
             ctx.home_dir.join("Library/Logs/com.openai.codex"),
             ctx.home_dir.join(".cache/codex-runtimes"),
         ];
@@ -50,10 +51,15 @@ impl AgentTarget for CodexTarget {
         dirs
     }
 
-    fn scan(&self, ctx: &CleanerContext, exempt_hours: u64, lang: Language) -> ScanResult {
+    fn scan_with_cache(
+        &self,
+        ctx: &CleanerContext,
+        exempt_hours: u64,
+        lang: Language,
+        cache: &mut DirSizeCache,
+    ) -> ScanResult {
         let now_ms = ctx.now();
         let usage_dirs = self.claimed_dirs(ctx);
-        let mut cache = DirSizeCache::new();
         cache.index_roots(&usage_dirs);
 
         let codex_dir = ctx.home_dir.join(".codex");
@@ -175,7 +181,7 @@ impl AgentTarget for CodexTarget {
 
         push_desktop_cache_dirs_cached(
             &mut items,
-            &mut cache,
+            cache,
             "codex",
             &codex_support,
             "Codex",
@@ -186,7 +192,7 @@ impl AgentTarget for CodexTarget {
         );
         push_desktop_cache_dirs_cached(
             &mut items,
-            &mut cache,
+            cache,
             "codex",
             &codex_bundle_support,
             "Codex Desktop",
@@ -246,10 +252,34 @@ impl AgentTarget for CodexTarget {
                 true,
             ),
             (
+                codex_dir.join("turn-diff-snapshots"),
+                ScanCategory::Snapshot,
+                "Codex 历史轮次代码差异快照 (turn-diff-snapshots)",
+                "Codex per-turn diff snapshots (turn-diff-snapshots)",
+                ItemStatus::Active,
+                true,
+            ),
+            (
+                codex_support.join("component_crx_cache"),
+                ScanCategory::Cache,
+                "Codex 桌面端 Chromium 组件缓存 (component_crx_cache)",
+                "Codex desktop Chromium component CRX cache",
+                ItemStatus::Active,
+                false,
+            ),
+            (
                 codex_app_cache.clone(),
                 ScanCategory::Cache,
                 "Codex macOS 系统应用缓存",
                 "Codex macOS Caches",
+                ItemStatus::Active,
+                false,
+            ),
+            (
+                ctx.home_dir.join("Library/Caches/com.openai.sky.app"),
+                ScanCategory::Cache,
+                "OpenAI Sky / Codex 桌面伴侣缓存",
+                "OpenAI Sky / Codex companion app cache",
                 ItemStatus::Active,
                 false,
             ),
@@ -281,7 +311,7 @@ impl AgentTarget for CodexTarget {
             if subitems {
                 push_subitems_or_dir(
                     &mut items,
-                    &mut cache,
+                    cache,
                     "codex",
                     &dir,
                     category,
@@ -295,7 +325,7 @@ impl AgentTarget for CodexTarget {
             } else {
                 push_dir_item_cached(
                     &mut items,
-                    &mut cache,
+                    cache,
                     "codex",
                     &dir,
                     category,
@@ -313,7 +343,7 @@ impl AgentTarget for CodexTarget {
             if dir != codex_support {
                 push_desktop_cache_dirs_cached(
                     &mut items,
-                    &mut cache,
+                    cache,
                     "codex",
                     &dir,
                     "Codex",
@@ -328,7 +358,7 @@ impl AgentTarget for CodexTarget {
             if dir != codex_dir_cache {
                 push_dir_item_cached(
                     &mut items,
-                    &mut cache,
+                    cache,
                     "codex",
                     &dir,
                     ScanCategory::Cache,
@@ -345,7 +375,7 @@ impl AgentTarget for CodexTarget {
             if dir != codex_logs {
                 push_dir_item_cached(
                     &mut items,
-                    &mut cache,
+                    cache,
                     "codex",
                     &dir,
                     ScanCategory::Log,

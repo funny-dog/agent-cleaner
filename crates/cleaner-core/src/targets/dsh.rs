@@ -485,6 +485,7 @@ impl AgentTarget for DshTarget {
             ctx.home_dir.join("Library/Caches/com.deepseek.dsh"),
             ctx.home_dir.join("Library/Caches/com.deepseek.dsh.ShipIt"),
             ctx.home_dir.join("Library/Logs/DeepSeek Harness"),
+            ctx.home_dir.join(".cache/dsh-free-search"),
         ];
         for app_name in [
             "@deepseek-ai/dsh-desktop",
@@ -505,10 +506,15 @@ impl AgentTarget for DshTarget {
         dirs
     }
 
-    fn scan(&self, ctx: &CleanerContext, exempt_hours: u64, lang: Language) -> ScanResult {
+    fn scan_with_cache(
+        &self,
+        ctx: &CleanerContext,
+        exempt_hours: u64,
+        lang: Language,
+        cache: &mut DirSizeCache,
+    ) -> ScanResult {
         let now_ms = ctx.now();
         let usage_dirs = self.claimed_dirs(ctx);
-        let mut cache = DirSizeCache::new();
         cache.index_roots(&usage_dirs);
 
         let dsh_dir = ctx.home_dir.join(".dsh");
@@ -529,7 +535,7 @@ impl AgentTarget for DshTarget {
                 };
                 push_dir_item_cached(
                     &mut items,
-                    &mut cache,
+                    cache,
                     "dsh",
                     &profile_dir.join(".dsh-market"),
                     ScanCategory::Cache,
@@ -609,7 +615,7 @@ impl AgentTarget for DshTarget {
             }
         }
 
-        scan_dsh_sessions(&dsh_dir, &mut items, &mut cache, exempt_hours, now_ms, lang);
+        scan_dsh_sessions(&dsh_dir, &mut items, cache, exempt_hours, now_ms, lang);
 
         let updater_dir = ctx
             .home_dir
@@ -624,69 +630,42 @@ impl AgentTarget for DshTarget {
             .join("Library/Application Support/@deepseek-ai/dsh-desktop");
 
         for support_root in [&app_support_desktop, &app_support_bundle] {
-            for (sub, category, zh, en) in [
-                (
-                    "Cache",
-                    ScanCategory::Cache,
-                    "DeepSeek Harness 桌面端 HTTP 缓存",
-                    "DeepSeek Harness desktop HTTP cache",
-                ),
-                (
-                    "Code Cache",
-                    ScanCategory::Cache,
-                    "DeepSeek Harness 桌面端 JS 字节码缓存",
-                    "DeepSeek Harness desktop JS code cache",
-                ),
-                (
-                    "GPUCache",
-                    ScanCategory::Cache,
-                    "DeepSeek Harness 桌面端 GPU 渲染缓存",
-                    "DeepSeek Harness desktop GPU cache",
-                ),
-                (
-                    "GraphiteDawnCache",
-                    ScanCategory::Cache,
-                    "DeepSeek Harness 桌面端 GraphiteDawn 图形缓存",
-                    "DeepSeek Harness desktop GraphiteDawn cache",
-                ),
-                (
-                    "DawnWebGPUCache",
-                    ScanCategory::Cache,
-                    "DeepSeek Harness 桌面端 DawnWebGPU 图形缓存",
-                    "DeepSeek Harness desktop DawnWebGPU cache",
-                ),
-                (
-                    "DawnGraphiteCache",
-                    ScanCategory::Cache,
-                    "DeepSeek Harness 桌面端 DawnGraphite 图形缓存",
-                    "DeepSeek Harness desktop DawnGraphite cache",
-                ),
-                (
-                    "Crashpad",
-                    ScanCategory::Log,
-                    "DeepSeek Harness 桌面端崩溃转储日志",
-                    "DeepSeek Harness desktop crashpad logs",
-                ),
-                (
-                    "logs",
-                    ScanCategory::Log,
-                    "DeepSeek Harness 桌面端运行日志",
-                    "DeepSeek Harness desktop runtime logs",
-                ),
-            ] {
-                push_dir_item_cached(
-                    &mut items,
-                    &mut cache,
-                    "dsh",
-                    &support_root.join(sub),
-                    category,
-                    lang.tr(zh, en),
-                    ItemStatus::Active,
-                    true,
-                    exempt_hours,
-                    now_ms,
-                    lang,
-                );
+            push_desktop_cache_dirs_cached(
+                &mut items,
+                cache,
+                "dsh",
+                support_root,
+                "DeepSeek Harness",
+                "DeepSeek Harness",
+                exempt_hours,
+                now_ms,
+                lang,
+            );
+        }
+
+        // Scan any `purge-install-backup.*` directories left behind in `~/.dsh`
+        if let Ok(entries) = fs::read_dir(&dsh_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.starts_with("purge-install-backup") {
+                    let desc = match lang {
+                        Language::Zh => format!("DeepSeek Harness 安装卸载残留备份: {name}"),
+                        Language::En => format!("DeepSeek Harness install backup residue: {name}"),
+                    };
+                    push_dir_item_cached(
+                        &mut items,
+                        cache,
+                        "dsh",
+                        &entry.path(),
+                        ScanCategory::Backup,
+                        &desc,
+                        ItemStatus::Cold,
+                        true,
+                        exempt_hours,
+                        now_ms,
+                        lang,
+                    );
+                }
             }
         }
 
@@ -765,11 +744,19 @@ impl AgentTarget for DshTarget {
                 ItemStatus::Active,
                 false,
             ),
+            (
+                ctx.home_dir.join(".cache/dsh-free-search"),
+                ScanCategory::Cache,
+                "DeepSeek Harness Free Search 缓存",
+                "DeepSeek Harness free-search cache",
+                ItemStatus::Active,
+                false,
+            ),
         ] {
             if subitems {
                 push_subitems_or_dir(
                     &mut items,
-                    &mut cache,
+                    cache,
                     "dsh",
                     &dir,
                     category,
@@ -783,7 +770,7 @@ impl AgentTarget for DshTarget {
             } else {
                 push_dir_item_cached(
                     &mut items,
-                    &mut cache,
+                    cache,
                     "dsh",
                     &dir,
                     category,
@@ -816,7 +803,7 @@ impl AgentTarget for DshTarget {
                 if !builtin_handled.contains(&dir) && extra_seen.insert(dir.clone()) {
                     push_desktop_cache_dirs_cached(
                         &mut items,
-                        &mut cache,
+                        cache,
                         "dsh",
                         &dir,
                         "DeepSeek Harness",
@@ -831,7 +818,7 @@ impl AgentTarget for DshTarget {
                 if !builtin_handled.contains(&dir) && extra_seen.insert(dir.clone()) {
                     push_dir_item_cached(
                         &mut items,
-                        &mut cache,
+                        cache,
                         "dsh",
                         &dir,
                         ScanCategory::Cache,
@@ -851,7 +838,7 @@ impl AgentTarget for DshTarget {
                 if !builtin_handled.contains(&dir) && extra_seen.insert(dir.clone()) {
                     push_dir_item_cached(
                         &mut items,
-                        &mut cache,
+                        cache,
                         "dsh",
                         &dir,
                         ScanCategory::Log,

@@ -326,6 +326,132 @@ button:disabled {
   background-clip: padding-box;
 }
 
+/* Inline continuous-row streaming selection frames (zero outer floating boxes, O(1) per row) */
+.stream-table {
+  border-collapse: separate;
+  border-spacing: 0;
+}
+
+.stream-row > td {
+  border-bottom: 1px solid hsl(var(--line-soft));
+  transition:
+    background-color 180ms ease-out,
+    border-color 280ms ease-out;
+}
+
+.stream-row[data-frame="single"] > td,
+.stream-row[data-frame="top"] > td,
+.stream-row[data-frame="middle"] > td,
+.stream-row[data-frame="bottom"] > td {
+  border-bottom-color: transparent;
+}
+
+/* Solid frame: just-settled streaming batch */
+.stream-row-solid[data-frame="single"] > td,
+.stream-row-solid[data-frame="top"] > td,
+.stream-row-solid[data-frame="middle"] > td,
+.stream-row-solid[data-frame="bottom"] > td {
+  background-color: hsl(var(--accent) / 0.055);
+}
+
+.stream-row-solid[data-frame="single"] > td:first-child,
+.stream-row-solid[data-frame="top"] > td:first-child,
+.stream-row-solid[data-frame="middle"] > td:first-child,
+.stream-row-solid[data-frame="bottom"] > td:first-child {
+  border-left: 1.5px solid hsl(var(--accent) / 0.88);
+}
+
+.stream-row-solid[data-frame="single"] > td:last-child,
+.stream-row-solid[data-frame="top"] > td:last-child,
+.stream-row-solid[data-frame="middle"] > td:last-child,
+.stream-row-solid[data-frame="bottom"] > td:last-child {
+  border-right: 1.5px solid hsl(var(--accent) / 0.88);
+}
+
+.stream-row-solid[data-frame="single"] > td,
+.stream-row-solid[data-frame="top"] > td {
+  border-top: 1.5px solid hsl(var(--accent) / 0.88);
+}
+
+.stream-row-solid[data-frame="single"] > td,
+.stream-row-solid[data-frame="bottom"] > td {
+  border-bottom: 1.5px solid hsl(var(--accent) / 0.88);
+}
+
+/* Inset soft divider inside contiguous framed rows (eliminates 1px border break on left/right) */
+.stream-row-solid[data-frame="top"] > td,
+.stream-row-solid[data-frame="middle"] > td,
+.stream-row-dashed[data-frame="top"] > td,
+.stream-row-dashed[data-frame="middle"] > td {
+  box-shadow: inset 0 -1px 0 hsl(var(--line) / 0.55);
+}
+
+/* Dashed frame: in-progress active agent rows */
+.stream-row-dashed[data-frame="single"] > td,
+.stream-row-dashed[data-frame="top"] > td,
+.stream-row-dashed[data-frame="middle"] > td,
+.stream-row-dashed[data-frame="bottom"] > td {
+  background-color: hsl(var(--accent) / 0.04);
+}
+
+.stream-row-dashed[data-frame="single"] > td:first-child,
+.stream-row-dashed[data-frame="top"] > td:first-child,
+.stream-row-dashed[data-frame="middle"] > td:first-child,
+.stream-row-dashed[data-frame="bottom"] > td:first-child {
+  border-left: 1.25px dashed hsl(var(--accent) / 0.72);
+}
+
+.stream-row-dashed[data-frame="single"] > td:last-child,
+.stream-row-dashed[data-frame="top"] > td:last-child,
+.stream-row-dashed[data-frame="middle"] > td:last-child,
+.stream-row-dashed[data-frame="bottom"] > td:last-child {
+  border-right: 1.25px dashed hsl(var(--accent) / 0.72);
+}
+
+.stream-row-dashed[data-frame="single"] > td,
+.stream-row-dashed[data-frame="top"] > td {
+  border-top: 1.25px dashed hsl(var(--accent) / 0.72);
+}
+
+.stream-row-dashed[data-frame="single"] > td,
+.stream-row-dashed[data-frame="bottom"] > td {
+  border-bottom: 1.25px dashed hsl(var(--accent) / 0.72);
+}
+
+/* Rounded corners only on outer frame extremities */
+.stream-row[data-frame="single"] > td:first-child,
+.stream-row[data-frame="top"] > td:first-child {
+  border-top-left-radius: 6px;
+}
+
+.stream-row[data-frame="single"] > td:last-child,
+.stream-row[data-frame="top"] > td:last-child {
+  border-top-right-radius: 6px;
+}
+
+.stream-row[data-frame="single"] > td:first-child,
+.stream-row[data-frame="bottom"] > td:first-child {
+  border-bottom-left-radius: 6px;
+}
+
+.stream-row[data-frame="single"] > td:last-child,
+.stream-row[data-frame="bottom"] > td:last-child {
+  border-bottom-right-radius: 6px;
+}
+
+/* Stage 3 natural fade-out over 280ms after 450ms settle hold */
+.stream-row-fading > td {
+  background-color: transparent !important;
+  border-top-color: transparent !important;
+  border-left-color: transparent !important;
+  border-right-color: transparent !important;
+  border-bottom-color: hsl(var(--line-soft)) !important;
+  box-shadow: none !important;
+  transition:
+    background-color 280ms ease-out,
+    border-color 280ms ease-out !important;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

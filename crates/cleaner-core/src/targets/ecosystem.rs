@@ -1,6 +1,7 @@
 use super::{
-    deduplicate_nested_items, platform_cache_dirs, platform_log_dirs, platform_support_dirs,
-    push_dir_item_cached, push_subitems_or_dir, AgentTarget, DESKTOP_CACHE_SUBDIRS,
+    collect_partition_cache_dirs, deduplicate_nested_items, platform_cache_dirs, platform_log_dirs,
+    platform_support_dirs, push_dir_item_cached, push_subitems_or_dir, AgentTarget,
+    DESKTOP_CACHE_SUBDIRS,
 };
 use crate::fs_safe::DirSizeCache;
 use crate::types::{CleanerContext, ItemStatus, Language, ScanCategory, ScanItem, ScanResult};
@@ -35,6 +36,16 @@ fn push_desktop_caches(
             cat.clone(),
             format!("{zh_app} {zh_kind}"),
             format!("{en_app} {en_kind}"),
+            ItemStatus::Active,
+            ScanGranularity::Directory,
+        ));
+    }
+    for (path, part_label, zh_kind, en_kind) in collect_partition_cache_dirs(support_dir) {
+        out.push((
+            path,
+            ScanCategory::Cache,
+            format!("{zh_app} 分区 ({part_label}) {zh_kind}"),
+            format!("{en_app} partition ({part_label}) {en_kind}"),
             ItemStatus::Active,
             ScanGranularity::Directory,
         ));
@@ -111,13 +122,14 @@ fn subitems_entry(
 
 /// Declarative table-driven scanner for ecosystem AI agents (single-pass size indexing,
 /// nested path deduplication, and sub-item level scanning for high-frequency bloated dirs).
-fn scan_table(
+fn scan_table_with_cache(
     agent: &str,
     usage_dirs: &[PathBuf],
     cleanable_dirs: &[CleanableEntry],
     ctx: &CleanerContext,
     exempt_hours: u64,
     lang: Language,
+    cache: &mut DirSizeCache,
 ) -> ScanResult {
     let now_ms = ctx.now();
     let any_exists = usage_dirs.iter().any(|d| d.exists());
@@ -131,7 +143,6 @@ fn scan_table(
         };
     }
 
-    let mut cache = DirSizeCache::new();
     cache.index_roots(usage_dirs);
 
     let mut seen_cleanable = HashSet::new();
@@ -143,7 +154,7 @@ fn scan_table(
         match granularity {
             ScanGranularity::SubItems => push_subitems_or_dir(
                 &mut items,
-                &mut cache,
+                cache,
                 agent,
                 dir,
                 category.clone(),
@@ -156,7 +167,7 @@ fn scan_table(
             ),
             ScanGranularity::Directory => push_dir_item_cached(
                 &mut items,
-                &mut cache,
+                cache,
                 agent,
                 dir,
                 category.clone(),
@@ -197,15 +208,22 @@ impl<T: EcosystemTarget> AgentTarget for T {
         self.spec(ctx).0
     }
 
-    fn scan(&self, ctx: &CleanerContext, exempt_hours: u64, lang: Language) -> ScanResult {
+    fn scan_with_cache(
+        &self,
+        ctx: &CleanerContext,
+        exempt_hours: u64,
+        lang: Language,
+        cache: &mut DirSizeCache,
+    ) -> ScanResult {
         let (usage_dirs, cleanable) = self.spec(ctx);
-        scan_table(
+        scan_table_with_cache(
             self.target_id(),
             &usage_dirs,
             &cleanable,
             ctx,
             exempt_hours,
             lang,
+            cache,
         )
     }
 }
@@ -230,8 +248,8 @@ impl EcosystemTarget for GeminiTarget {
         let ag_cache = caches.join("com.google.antigravity");
         let ag_shipit = caches.join("com.google.antigravity.ShipIt");
         let ag_cache_short = caches.join("antigravity");
-        let gemini_mac_cache = caches.join("com.google.geminimacos");
-        let gemini_launcher_cache = caches.join("com.google.geminimacos.launcher");
+        let gemini_mac_cache = caches.join("com.google.GeminiMacOS");
+        let gemini_launcher_cache = caches.join("com.google.GeminiMacOS.launcher");
         let xdg_ag_cache = ctx.home_dir.join(".cache/antigravity");
         let ag_logs = ctx.home_dir.join("Library/Logs/Antigravity");
 
@@ -241,6 +259,13 @@ impl EcosystemTarget for GeminiTarget {
                 ScanCategory::Tmp,
                 "Gemini / Antigravity 临时工作文件",
                 "Gemini / Antigravity scratch & temp files",
+                ItemStatus::Active,
+            ),
+            entry(
+                gemini.join("logs"),
+                ScanCategory::Log,
+                "Gemini CLI 安装与运行日志",
+                "Gemini CLI install & runtime logs",
                 ItemStatus::Active,
             ),
             subitems_entry(
@@ -311,6 +336,20 @@ impl EcosystemTarget for GeminiTarget {
                 format!("{zh_prefix} 运行日志"),
                 format!("{en_prefix} runtime logs"),
                 ItemStatus::Active,
+            ));
+            cleanable.push(entry(
+                root.join("cache"),
+                ScanCategory::Cache,
+                format!("{zh_prefix} 本地缓存"),
+                format!("{en_prefix} local cache"),
+                ItemStatus::Active,
+            ));
+            cleanable.push(entry(
+                root.join("crashes"),
+                ScanCategory::Tmp,
+                format!("{zh_prefix} 崩溃转储日志"),
+                format!("{en_prefix} crash logs"),
+                ItemStatus::Cold,
             ));
             cleanable.push(subitems_entry(
                 root.join("scratch"),
@@ -440,6 +479,8 @@ impl EcosystemTarget for WorkbuddyTarget {
     fn spec(&self, ctx: &CleanerContext) -> (Vec<PathBuf>, Vec<CleanableEntry>) {
         let wb = ctx.home_dir.join(".workbuddy");
         let wb_ai = ctx.home_dir.join(".workbuddy-ai");
+        let wb_cu = ctx.home_dir.join(".workbuddy-computer-use");
+        let wb_proxy = ctx.home_dir.join(".local/share/workbuddy-proxy");
         let support = ctx.home_dir.join("Library/Application Support");
         let wb_support = support.join("WorkBuddy");
         let wb_ai_support = support.join("WorkBuddy AI");
@@ -470,6 +511,41 @@ impl EcosystemTarget for WorkbuddyTarget {
                 "WorkBuddy AI 版本迁移安装包残留",
                 "WorkBuddy AI macOS BundleMigration updater residue",
                 ItemStatus::Cold,
+            ),
+            entry(
+                wb_support.join("pending-telemetry"),
+                ScanCategory::Log,
+                "WorkBuddy 待上报遥测日志",
+                "WorkBuddy pending telemetry logs",
+                ItemStatus::Active,
+            ),
+            entry(
+                wb_ai_support.join("pending-telemetry"),
+                ScanCategory::Log,
+                "WorkBuddy AI 待上报遥测日志",
+                "WorkBuddy AI pending telemetry logs",
+                ItemStatus::Active,
+            ),
+            entry(
+                wb_cu.join("logs"),
+                ScanCategory::Log,
+                "WorkBuddy Computer Use 运行日志",
+                "WorkBuddy Computer Use runtime logs",
+                ItemStatus::Active,
+            ),
+            entry(
+                wb_cu.join("cache"),
+                ScanCategory::Cache,
+                "WorkBuddy Computer Use 缓存",
+                "WorkBuddy Computer Use cache",
+                ItemStatus::Active,
+            ),
+            entry(
+                wb_proxy.join("logs"),
+                ScanCategory::Log,
+                "WorkBuddy Proxy 运行日志",
+                "WorkBuddy Proxy runtime logs",
+                ItemStatus::Active,
             ),
         ];
 
@@ -567,6 +643,8 @@ impl EcosystemTarget for WorkbuddyTarget {
         let mut usage = vec![
             wb,
             wb_ai,
+            wb_cu,
+            wb_proxy,
             wb_support,
             wb_ai_support,
             wb_mac_support,
@@ -723,6 +801,20 @@ impl EcosystemTarget for QoderTarget {
 
         push_desktop_caches(&mut cleanable, &stable_support, "Qoder", "Qoder");
         push_desktop_caches(&mut cleanable, &cn_stable_support, "Qoder CN", "Qoder CN");
+        cleanable.push(entry(
+            stable_support.join("updates"),
+            ScanCategory::Updater,
+            "Qoder 桌面端更新缓存 (updates)",
+            "Qoder desktop updates cache",
+            ItemStatus::Cold,
+        ));
+        cleanable.push(entry(
+            cn_stable_support.join("updates"),
+            ScanCategory::Updater,
+            "Qoder CN 桌面端更新缓存 (updates)",
+            "Qoder CN desktop updates cache",
+            ItemStatus::Cold,
+        ));
 
         let mut usage = vec![
             qoder,
@@ -762,10 +854,18 @@ impl EcosystemTarget for KimiTarget {
         let kimi_code = ctx.home_dir.join(".kimi-code");
         let kimi_work = ctx.home_dir.join(".kimi-work");
         let kimi_webbridge = ctx.home_dir.join(".kimi-webbridge");
-        let kimi_desktop = ctx
-            .home_dir
-            .join("Library/Application Support/kimi-desktop");
-        let kimi_code_cache = ctx.home_dir.join("Library/Caches/kimi-code");
+        let kimi_cu = ctx.home_dir.join(".kimi-cu");
+        let kimi_openclaw = ctx.home_dir.join(".kimi_openclaw");
+        let support = ctx.home_dir.join("Library/Application Support");
+        let kimi_support = support.join("Kimi");
+        let kimi_desktop = support.join("kimi-desktop");
+        let kimi_cu_support = support.join("KimiCU");
+        let caches = ctx.home_dir.join("Library/Caches");
+        let kimi_code_cache = caches.join("kimi-code");
+        let kimi_cu_cache = caches.join("ai.kimi.cu");
+        let kimi_chat_cache = caches.join("com.moonshot.kimichat");
+        let kimi_chat_shipit = caches.join("com.moonshot.kimichat.ShipIt");
+        let kimi_desktop_updater = caches.join("kimi-desktop-updater");
 
         let mut cleanable = vec![
             entry(
@@ -780,6 +880,13 @@ impl EcosystemTarget for KimiTarget {
                 ScanCategory::Log,
                 "Kimi 遥测日志",
                 "Kimi telemetry logs",
+                ItemStatus::Active,
+            ),
+            entry(
+                kimi_support.join("telemetry"),
+                ScanCategory::Log,
+                "Kimi 桌面端遥测日志",
+                "Kimi desktop telemetry logs",
                 ItemStatus::Active,
             ),
             subitems_entry(
@@ -797,11 +904,60 @@ impl EcosystemTarget for KimiTarget {
                 ItemStatus::Active,
             ),
             entry(
+                kimi_cu.join("logs"),
+                ScanCategory::Log,
+                "Kimi Computer Use 运行日志",
+                "Kimi Computer Use runtime logs",
+                ItemStatus::Active,
+            ),
+            entry(
+                kimi_openclaw.join("config-backups"),
+                ScanCategory::Backup,
+                "Kimi OpenClaw 历史配置备份",
+                "Kimi OpenClaw configuration backups",
+                ItemStatus::Cold,
+            ),
+            entry(
+                kimi_openclaw.join("logs"),
+                ScanCategory::Log,
+                "Kimi OpenClaw 运行日志",
+                "Kimi OpenClaw runtime logs",
+                ItemStatus::Active,
+            ),
+            entry(
                 kimi_code_cache.clone(),
                 ScanCategory::Cache,
                 "Kimi Code macOS 缓存",
                 "Kimi Code macOS Caches",
                 ItemStatus::Active,
+            ),
+            entry(
+                kimi_cu_cache.clone(),
+                ScanCategory::Cache,
+                "Kimi Computer Use macOS 缓存",
+                "Kimi Computer Use macOS Caches",
+                ItemStatus::Active,
+            ),
+            entry(
+                kimi_chat_cache.clone(),
+                ScanCategory::Cache,
+                "Kimi Chat macOS 应用缓存",
+                "Kimi Chat macOS Caches",
+                ItemStatus::Active,
+            ),
+            entry(
+                kimi_chat_shipit.clone(),
+                ScanCategory::Updater,
+                "Kimi Chat ShipIt 更新安装包残留",
+                "Kimi Chat ShipIt updater cache",
+                ItemStatus::Cold,
+            ),
+            entry(
+                kimi_desktop_updater.clone(),
+                ScanCategory::Updater,
+                "Kimi Desktop 自动更新安装包缓存",
+                "Kimi Desktop updater cache",
+                ItemStatus::Cold,
             ),
         ];
 
@@ -879,8 +1035,16 @@ impl EcosystemTarget for KimiTarget {
             kimi_code,
             kimi_work,
             kimi_webbridge,
+            kimi_cu,
+            kimi_openclaw,
+            kimi_support,
             kimi_desktop,
+            kimi_cu_support,
             kimi_code_cache,
+            kimi_cu_cache,
+            kimi_chat_cache,
+            kimi_chat_shipit,
+            kimi_desktop_updater,
         ];
         push_platform_desktop_app(
             &mut usage,
@@ -1511,6 +1675,13 @@ impl EcosystemTarget for ZedTarget {
                 "Zed 编辑器与 AI Agent 日志",
                 "Zed editor & AI agent logs",
                 ItemStatus::Active,
+            ),
+            entry(
+                support.join("hang_traces"),
+                ScanCategory::Log,
+                "Zed 卡死追踪转储日志 (hang_traces)",
+                "Zed hang trace dumps",
+                ItemStatus::Cold,
             ),
             entry(
                 zed_logs.clone(),

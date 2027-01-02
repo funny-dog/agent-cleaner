@@ -143,7 +143,7 @@ fn meta_mtime_ms(meta: &fs::Metadata) -> Option<u64> {
         .map(|d| d.as_millis() as u64)
 }
 
-fn path_key_string(path: &Path) -> String {
+pub(crate) fn path_key_string(path: &Path) -> String {
     let norm = normalize_lexical(path);
     let mut s = norm.to_string_lossy().replace('\\', "/");
     while s.len() > 1 && s.ends_with('/') {
@@ -175,10 +175,6 @@ pub fn normalized_path_depth(path: &Path) -> usize {
 
 pub(crate) fn is_os_metadata_name(name: &str) -> bool {
     matches!(name, ".DS_Store" | "Thumbs.db" | "desktop.ini")
-}
-
-fn is_os_metadata_file(name: &std::ffi::OsStr) -> bool {
-    name.to_str().is_some_and(is_os_metadata_name)
 }
 
 /// Return true if `candidate` is equal to `ancestor` or strictly nested inside `ancestor`.
@@ -253,6 +249,18 @@ impl DirSizeCache {
         Self::default()
     }
 
+    pub(crate) fn from_precomputed(
+        dir_stats: HashMap<String, DirStats>,
+        indexed_roots: Vec<PathBuf>,
+        dir_visits: usize,
+    ) -> Self {
+        Self {
+            dir_stats,
+            indexed_roots,
+            dir_visits,
+        }
+    }
+
     /// Number of directories read via `fs::read_dir` across the lifetime of this cache.
     pub fn dir_visits(&self) -> usize {
         self.dir_visits
@@ -291,29 +299,21 @@ impl DirSizeCache {
             if !frame.expanded {
                 self.dir_visits += 1;
                 let mut child_dirs = Vec::new();
-                if let Ok(entries) = fs::read_dir(&frame.path) {
-                    for entry in entries.flatten() {
-                        let Ok(ft) = entry.file_type() else {
-                            continue;
-                        };
-                        let p = entry.path();
-                        if ft.is_symlink() {
-                            if let Ok(meta) = fs::symlink_metadata(&p) {
-                                frame.own_size = frame.own_size.saturating_add(meta.len());
-                            }
-                        } else if ft.is_dir() {
-                            let ck = path_key_string(&p);
+                if let Ok(entries) = crate::work_stealing::read_dir_bulk(&frame.path) {
+                    for entry in entries {
+                        if entry.is_symlink {
+                            frame.own_size = frame.own_size.saturating_add(entry.size_bytes);
+                        } else if entry.is_dir {
+                            let ck = path_key_string(&entry.path);
                             let already_indexed = self.dir_stats.contains_key(&ck);
                             frame.children.push(ck);
                             if !already_indexed {
-                                child_dirs.push(p);
+                                child_dirs.push(entry.path);
                             }
-                        } else if let Ok(meta) = fs::symlink_metadata(&p) {
-                            frame.own_size = frame
-                                .own_size
-                                .saturating_add(physical_or_logical_size_from_meta(&meta));
-                            if !is_os_metadata_file(&entry.file_name()) {
-                                if let Some(ts) = meta_mtime_ms(&meta) {
+                        } else if entry.is_regular_file {
+                            frame.own_size = frame.own_size.saturating_add(entry.size_bytes);
+                            if !is_os_metadata_name(&entry.name) {
+                                if let Some(ts) = entry.mtime_ms {
                                     frame.own_max_mtime_ms = Some(
                                         frame.own_max_mtime_ms.map_or(ts, |prev| prev.max(ts)),
                                     );

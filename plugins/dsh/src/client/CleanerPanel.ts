@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { DICT, readStoredLang, writeStoredLang } from './i18n.js';
 import { SCOPED_CSS } from './styles.js';
 import { DoctorTab } from './tabs/DoctorTab.js';
@@ -7,6 +7,7 @@ import { ScanTab } from './tabs/ScanTab.js';
 import { SettingsTab } from './tabs/SettingsTab.js';
 import { TrashTab } from './tabs/TrashTab.js';
 import type {
+  ActiveAgentProgress,
   BackupEntry,
   CleanerConfig,
   Lang,
@@ -14,10 +15,46 @@ import type {
   Recommendation,
   ScanItem,
   ScanProgress,
+  ScanResult,
   TabKey,
   TrashBatch,
 } from './types.js';
-import { agentLabel, apiJson, formatBytes, formatTimeAgo, ICONS, SvgIcon } from './utils.js';
+import { apiJson, formatBytes, formatTimeAgo, ICONS, SvgIcon } from './utils.js';
+
+const STREAM_MERGE_WINDOW_MS = 140;
+const STREAMING_SORT_LIMIT = 500;
+const SETTLE_HOLD_MS = 450;
+const SETTLE_FADE_MS = 280;
+
+interface StreamDisplayState {
+  agents: ScanResult[];
+  activeAgents: ActiveAgentProgress[];
+  completed: number;
+  total: number;
+  accumulatedDiskBytes: number;
+  accumulatedReclaimableBytes: number;
+  accumulatedRecommendedBytes: number;
+  latestBatchIds: Set<string>;
+}
+
+const EMPTY_STREAM_STATE: StreamDisplayState = {
+  agents: [],
+  activeAgents: [],
+  completed: 0,
+  total: 0,
+  accumulatedDiskBytes: 0,
+  accumulatedReclaimableBytes: 0,
+  accumulatedRecommendedBytes: 0,
+  latestBatchIds: new Set(),
+};
+
+function prefersReducedMotion(): boolean {
+  try {
+    return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  } catch {
+    return false;
+  }
+}
 
 let cachedPanelState: {
   data: OverviewPayload;
@@ -33,7 +70,9 @@ export function CleanerPanel() {
   const [data, setData] = useState<OverviewPayload | null>(cachedPanelState?.data ?? null);
   const [config, setConfig] = useState<CleanerConfig | null>(cachedPanelState?.config ?? null);
   const [backups, setBackups] = useState<BackupEntry[]>(cachedPanelState?.backups ?? []);
-  const [scanProgress, setScanProgress] = useState<ScanProgress | null>(null);
+  const [streamState, setStreamState] = useState<StreamDisplayState>(EMPTY_STREAM_STATE);
+  const [settlingIds, setSettlingIds] = useState<Set<string>>(new Set());
+  const [settlingFading, setSettlingFading] = useState(false);
   const [scannedAt, setScannedAt] = useState<number | null>(cachedPanelState?.scannedAt ?? null);
   const [, setTimeTick] = useState(0);
   const [loading, setLoading] = useState(!cachedPanelState);
@@ -51,6 +90,211 @@ export function CleanerPanel() {
   const [notice, setNotice] = useState<{ kind: 'info' | 'error'; text: string } | null>(null);
 
   const t = DICT[lang];
+
+  const streamBufRef = useRef({
+    scanId: -1,
+    highestSeq: 0,
+    agentsMap: new Map<string, ScanResult>(),
+    activeAgents: [] as ActiveAgentProgress[],
+    completed: 0,
+    total: 0,
+    accumulatedDiskBytes: 0,
+    accumulatedReclaimableBytes: 0,
+    accumulatedRecommendedBytes: 0,
+    pendingBatchIds: new Set<string>(),
+    lastFlushedBatchIds: new Set<string>(),
+    hasEmittedFirstBatch: false,
+    hadStreamedData: false,
+    flushTimer: null as number | null,
+    settleHoldTimer: null as number | null,
+    settleFadeTimer: null as number | null,
+  });
+
+  const clearSettleTimers = useCallback(() => {
+    const buf = streamBufRef.current;
+    if (buf.settleHoldTimer !== null) {
+      window.clearTimeout(buf.settleHoldTimer);
+      buf.settleHoldTimer = null;
+    }
+    if (buf.settleFadeTimer !== null) {
+      window.clearTimeout(buf.settleFadeTimer);
+      buf.settleFadeTimer = null;
+    }
+  }, []);
+
+  const resetStreamBuffer = useCallback(() => {
+    const buf = streamBufRef.current;
+    if (buf.flushTimer !== null) {
+      window.clearTimeout(buf.flushTimer);
+      buf.flushTimer = null;
+    }
+    clearSettleTimers();
+    buf.agentsMap.clear();
+    buf.activeAgents = [];
+    buf.completed = 0;
+    buf.total = 0;
+    buf.accumulatedDiskBytes = 0;
+    buf.accumulatedReclaimableBytes = 0;
+    buf.accumulatedRecommendedBytes = 0;
+    buf.pendingBatchIds.clear();
+    buf.lastFlushedBatchIds.clear();
+    buf.hasEmittedFirstBatch = false;
+    buf.hadStreamedData = false;
+    setStreamState(EMPTY_STREAM_STATE);
+    setSettlingIds(new Set());
+    setSettlingFading(false);
+  }, [clearSettleTimers]);
+
+  const flushStreamBuffer = useCallback(() => {
+    const buf = streamBufRef.current;
+    if (buf.flushTimer !== null) {
+      window.clearTimeout(buf.flushTimer);
+      buf.flushTimer = null;
+    }
+    const batchIds = new Set(buf.pendingBatchIds);
+    buf.pendingBatchIds.clear();
+    if (batchIds.size > 0) {
+      buf.lastFlushedBatchIds = batchIds;
+    }
+    const agentsList = [...buf.agentsMap.values()];
+    if (agentsList.length > 0 || buf.activeAgents.some((a) => (a.partialBytes ?? 0) > 0)) {
+      buf.hadStreamedData = true;
+    }
+    setStreamState({
+      agents: agentsList,
+      activeAgents: [...buf.activeAgents],
+      completed: buf.completed,
+      total: buf.total,
+      accumulatedDiskBytes: buf.accumulatedDiskBytes,
+      accumulatedReclaimableBytes: buf.accumulatedReclaimableBytes,
+      accumulatedRecommendedBytes: buf.accumulatedRecommendedBytes,
+      latestBatchIds: batchIds.size > 0 ? batchIds : new Set(buf.lastFlushedBatchIds),
+    });
+  }, []);
+
+  const triggerFinalSettleHighlight = useCallback(
+    (finalBatchIds: Set<string>) => {
+      clearSettleTimers();
+      if (finalBatchIds.size === 0 || prefersReducedMotion()) {
+        setSettlingIds(new Set());
+        setSettlingFading(false);
+        return;
+      }
+      setSettlingIds(new Set(finalBatchIds));
+      setSettlingFading(false);
+      const buf = streamBufRef.current;
+      buf.settleHoldTimer = window.setTimeout(() => {
+        buf.settleHoldTimer = null;
+        setSettlingFading(true);
+        buf.settleFadeTimer = window.setTimeout(() => {
+          buf.settleFadeTimer = null;
+          setSettlingIds(new Set());
+          setSettlingFading(false);
+        }, SETTLE_FADE_MS);
+      }, SETTLE_HOLD_MS);
+    },
+    [clearSettleTimers],
+  );
+
+  const ingestStreamChunk = useCallback(
+    (prog: ScanProgress) => {
+      const buf = streamBufRef.current;
+      if (!prog || typeof prog.completed !== 'number') return;
+      const evScanId = typeof prog.scanId === 'number' ? prog.scanId : 0;
+      const evSeq = typeof prog.sequence === 'number' ? prog.sequence : buf.highestSeq + 1;
+
+      if (prog.phase === 'started') {
+        if (evScanId < buf.scanId) return;
+        if (buf.flushTimer !== null) {
+          window.clearTimeout(buf.flushTimer);
+          buf.flushTimer = null;
+        }
+        buf.scanId = evScanId;
+        buf.highestSeq = evSeq;
+        buf.agentsMap.clear();
+        buf.activeAgents = Array.isArray(prog.activeAgents) ? [...prog.activeAgents] : [];
+        buf.completed = prog.completed;
+        buf.total = prog.total;
+        buf.accumulatedDiskBytes = 0;
+        buf.accumulatedReclaimableBytes = 0;
+        buf.accumulatedRecommendedBytes = 0;
+        buf.pendingBatchIds.clear();
+        buf.lastFlushedBatchIds.clear();
+        buf.hasEmittedFirstBatch = false;
+        buf.hadStreamedData = false;
+        return;
+      }
+
+      if (evScanId < buf.scanId) return;
+      if (evScanId === buf.scanId && typeof prog.sequence === 'number' && evSeq <= buf.highestSeq) {
+        return;
+      }
+      if (evScanId > buf.scanId) {
+        buf.scanId = evScanId;
+        buf.agentsMap.clear();
+        buf.pendingBatchIds.clear();
+        buf.lastFlushedBatchIds.clear();
+        buf.hasEmittedFirstBatch = false;
+        buf.hadStreamedData = false;
+      }
+      buf.highestSeq = evSeq;
+
+      if (Array.isArray(prog.completedAgents)) {
+        for (const res of prog.completedAgents) {
+          buf.agentsMap.set(res.agent, res);
+          for (const it of res.items ?? []) {
+            buf.pendingBatchIds.add(it.id);
+          }
+        }
+      }
+      if (Array.isArray(prog.activeAgents)) {
+        buf.activeAgents = [...prog.activeAgents];
+      }
+      buf.completed = prog.completed;
+      buf.total = prog.total;
+      if (typeof prog.accumulatedDiskBytes === 'number') {
+        buf.accumulatedDiskBytes = Math.max(buf.accumulatedDiskBytes, prog.accumulatedDiskBytes);
+      }
+      if (typeof prog.accumulatedReclaimableBytes === 'number') {
+        buf.accumulatedReclaimableBytes = prog.accumulatedReclaimableBytes;
+      }
+      if (typeof prog.accumulatedRecommendedBytes === 'number') {
+        buf.accumulatedRecommendedBytes = prog.accumulatedRecommendedBytes;
+      }
+
+      if (prog.phase === 'finished') {
+        if (buf.flushTimer !== null) {
+          window.clearTimeout(buf.flushTimer);
+          buf.flushTimer = null;
+        }
+        if (buf.hadStreamedData) {
+          const trailing =
+            buf.pendingBatchIds.size > 0
+              ? new Set(buf.pendingBatchIds)
+              : new Set(buf.lastFlushedBatchIds);
+          buf.pendingBatchIds.clear();
+          buf.lastFlushedBatchIds = trailing;
+        } else {
+          buf.pendingBatchIds.clear();
+          buf.lastFlushedBatchIds.clear();
+        }
+        return;
+      }
+
+      const hasData =
+        (Array.isArray(prog.completedAgents) && prog.completedAgents.length > 0) ||
+        buf.activeAgents.some((a) => (a.partialBytes ?? 0) > 0);
+      if (!buf.hasEmittedFirstBatch && hasData) {
+        buf.hasEmittedFirstBatch = true;
+        flushStreamBuffer();
+        return;
+      }
+      if (buf.flushTimer === null && hasData) {
+        buf.flushTimer = window.setTimeout(flushStreamBuffer, STREAM_MERGE_WINDOW_MS);
+      }
+    },
+    [flushStreamBuffer],
+  );
 
   useEffect(() => {
     if (data && scannedAt !== null) {
@@ -78,6 +322,7 @@ export function CleanerPanel() {
 
   const load = useCallback(
     async (hours = exemptHours, curLang = lang, preserveSelection = false, force = false) => {
+      resetStreamBuffer();
       setLoading(true);
       try {
         const [ov, cfgRes, bakRes] = await Promise.allSettled([
@@ -96,6 +341,10 @@ export function CleanerPanel() {
           bakRes.status === 'fulfilled' && Array.isArray(bakRes.value) ? bakRes.value : backups;
         if (cfgRes.status === 'fulfilled') setConfig(nextCfg);
         if (bakRes.status === 'fulfilled') setBackups(nextBaks);
+
+        const buf = streamBufRef.current;
+        const hadStreamed = buf.hadStreamedData;
+        const finalSettleBatch = hadStreamed ? new Set(buf.lastFlushedBatchIds) : new Set<string>();
 
         const now = typeof ovVal.scannedAt === 'number' ? ovVal.scannedAt : Date.now();
         let nextSel = selectedIds;
@@ -118,18 +367,25 @@ export function CleanerPanel() {
           config: nextCfg,
           backups: nextBaks,
         };
+        if (hadStreamed && finalSettleBatch.size > 0) {
+          triggerFinalSettleHighlight(finalSettleBatch);
+        }
       } catch (err) {
         setNotice({ kind: 'error', text: err instanceof Error ? err.message : String(err) });
       } finally {
         setLoading(false);
+        if (streamBufRef.current.flushTimer !== null) {
+          window.clearTimeout(streamBufRef.current.flushTimer);
+          streamBufRef.current.flushTimer = null;
+        }
+        setStreamState(EMPTY_STREAM_STATE);
       }
     },
-    [exemptHours, lang, selectedIds, config, backups],
+    [exemptHours, lang, selectedIds, config, backups, resetStreamBuffer, triggerFinalSettleHighlight],
   );
 
   useEffect(() => {
     if (!loading) {
-      setScanProgress(null);
       return;
     }
 
@@ -143,8 +399,8 @@ export function CleanerPanel() {
         if (closed) return;
         try {
           const prog = await apiJson<ScanProgress>('/agent-cleaner/api/progress');
-          if (!closed && prog && typeof prog.completed === 'number') {
-            setScanProgress(prog);
+          if (!closed && prog) {
+            ingestStreamChunk(prog);
           }
         } catch {
           // ignore transient progress fetch errors
@@ -161,9 +417,7 @@ export function CleanerPanel() {
           if (closed) return;
           try {
             const parsed = JSON.parse(evt.data) as ScanProgress;
-            if (parsed && typeof parsed.completed === 'number') {
-              setScanProgress(parsed);
-            }
+            ingestStreamChunk(parsed);
           } catch {
             // ignore malformed progress chunk
           }
@@ -187,7 +441,7 @@ export function CleanerPanel() {
       if (es) es.close();
       if (pollTimer !== null) window.clearInterval(pollTimer);
     };
-  }, [loading]);
+  }, [loading, ingestStreamChunk]);
 
   useEffect(() => {
     if (!cachedPanelState) {
@@ -205,13 +459,27 @@ export function CleanerPanel() {
     setLang(next);
   };
 
-  const agents = data?.agents ?? [];
+  const hasStreamedData =
+    loading &&
+    (streamState.agents.length > 0 ||
+      streamState.activeAgents.some((a) => (a.partialBytes ?? 0) > 0));
+  const isStreaming = loading && hasStreamedData;
+  const showSkeleton = loading && !hasStreamedData && !data;
+
+  const agents = useMemo<ScanResult[]>(
+    () => (isStreaming ? streamState.agents : (data?.agents ?? [])),
+    [isStreaming, streamState.agents, data],
+  );
   const allItems = useMemo(() => agents.flatMap((a) => a.items), [agents]);
+
+  const highlightedItemIds = useMemo<ReadonlySet<string>>(
+    () => (isStreaming ? streamState.latestBatchIds : settlingIds),
+    [isStreaming, streamState.latestBatchIds, settlingIds],
+  );
 
   const visibleItems = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    const rank = (r: Recommendation) => (r === 'recommended' ? 0 : r === 'optional' ? 1 : 2);
-    return allItems
+    const filtered = allItems
       .filter((it) => (agentFilter === 'all' ? true : it.agent === agentFilter))
       .filter((it) => (recFilter === 'all' ? true : it.recommendation === recFilter))
       .filter((it) =>
@@ -221,9 +489,24 @@ export function CleanerPanel() {
             it.agent.toLowerCase().includes(q) ||
             it.recommendationReason.toLowerCase().includes(q)
           : true,
-      )
-      .sort((a, b) => rank(a.recommendation) - rank(b.recommendation) || b.sizeBytes - a.sizeBytes);
-  }, [allItems, agentFilter, recFilter, searchQuery]);
+      );
+
+    if (isStreaming && filtered.length > STREAMING_SORT_LIMIT) {
+      const recent: ScanItem[] = [];
+      const rest: ScanItem[] = [];
+      for (const it of filtered) {
+        if (streamState.latestBatchIds.has(it.id)) recent.push(it);
+        else rest.push(it);
+      }
+      recent.sort((a, b) => b.sizeBytes - a.sizeBytes);
+      return [...recent, ...rest];
+    }
+
+    const rank = (r: Recommendation) => (r === 'recommended' ? 0 : r === 'optional' ? 1 : 2);
+    return [...filtered].sort(
+      (a, b) => rank(a.recommendation) - rank(b.recommendation) || b.sizeBytes - a.sizeBytes,
+    );
+  }, [allItems, agentFilter, recFilter, searchQuery, isStreaming, streamState.latestBatchIds]);
 
   const selectedItems = useMemo(
     () => allItems.filter((it) => selectedIds.has(it.id)),
@@ -496,23 +779,41 @@ export function CleanerPanel() {
     }
   };
 
-  const totalDisk = agents.reduce((s, a) => s + (a.diskUsageBytes || 0), 0);
+  const totalDisk = isStreaming
+    ? streamState.accumulatedDiskBytes
+    : agents.reduce((s, a) => s + (a.diskUsageBytes || 0), 0);
   const safeTotalDisk = Math.max(1, totalDisk);
-  const diskBreakdownAgents = useMemo(
-    () =>
-      agents
-        .filter((a) => (a.diskUsageBytes || 0) > 0)
-        .sort(
-          (a, b) =>
-            (b.diskUsageBytes || 0) - (a.diskUsageBytes || 0) ||
-            (b.totalBytes || 0) - (a.totalBytes || 0) ||
-            a.agent.localeCompare(b.agent),
-        ),
-    [agents],
-  );
-  const totalReclaim = agents.reduce((s, a) => s + (a.totalBytes || 0), 0);
+  const diskBreakdownAgents = useMemo(() => {
+    const list: ScanResult[] = [...agents];
+    if (isStreaming) {
+      const seen = new Set(list.map((a) => a.agent));
+      for (const act of streamState.activeAgents) {
+        if (!seen.has(act.agent) && act.partialBytes > 0) {
+          list.push({
+            agent: act.agent,
+            items: [],
+            totalBytes: 0,
+            diskUsageBytes: act.partialBytes,
+          });
+        }
+      }
+    }
+    return list
+      .filter((a) => (a.diskUsageBytes || 0) > 0)
+      .sort(
+        (a, b) =>
+          (b.diskUsageBytes || 0) - (a.diskUsageBytes || 0) ||
+          (b.totalBytes || 0) - (a.totalBytes || 0) ||
+          a.agent.localeCompare(b.agent),
+      );
+  }, [agents, isStreaming, streamState.activeAgents]);
+  const totalReclaim = isStreaming
+    ? streamState.accumulatedReclaimableBytes
+    : agents.reduce((s, a) => s + (a.totalBytes || 0), 0);
   const recItems = allItems.filter((i) => i.recommendation === 'recommended');
-  const recBytes = recItems.reduce((s, i) => s + i.sizeBytes, 0);
+  const recBytes = isStreaming
+    ? streamState.accumulatedRecommendedBytes
+    : recItems.reduce((s, i) => s + i.sizeBytes, 0);
   const optCount = allItems.filter((i) => i.recommendation === 'optional').length;
   const exemptCount = allItems.filter((i) => i.recommendation === 'exempt').length;
   const audit = data?.mcpAudit?.audit;
@@ -637,71 +938,6 @@ export function CleanerPanel() {
     React.createElement(
       'div',
       { className: 'ac-body-wrap' },
-      loading &&
-        React.createElement(
-          'div',
-          { className: 'ac-loading-overlay', role: 'status', 'aria-live': 'polite' },
-          React.createElement(
-            'div',
-            { className: 'ac-loading-card' },
-            React.createElement(
-              'div',
-              { className: 'ac-radar' },
-              React.createElement('div', { className: 'ac-radar-outer ac-spin' }),
-              React.createElement('div', { className: 'ac-radar-inner ac-spin-reverse' }),
-              React.createElement(
-                'div',
-                { className: 'ac-radar-core' },
-                React.createElement(SvgIcon, { size: 18, paths: ICONS.broom }),
-              ),
-            ),
-            React.createElement(
-              'div',
-              {
-                style: {
-                  marginTop: 14,
-                  fontSize: 14,
-                  fontWeight: 600,
-                  color: 'var(--ac-text-primary)',
-                },
-              },
-              data ? t.rescanningTitle : t.scanningTitle,
-            ),
-            React.createElement(
-              'div',
-              {
-                style: {
-                  marginTop: 6,
-                  fontSize: 12,
-                  lineHeight: 1.5,
-                  color: 'var(--ac-text-secondary)',
-                },
-              },
-              scanProgress && scanProgress.total > 0
-                ? t.progressStatus(
-                    agentLabel(scanProgress.agent || '...'),
-                    scanProgress.completed,
-                    scanProgress.total,
-                    formatBytes(scanProgress.currentBytes || 0),
-                  )
-                : t.scanningSubtitle,
-            ),
-            React.createElement(
-              'div',
-              { className: 'ac-progress-track' },
-              React.createElement('div', {
-                className: 'ac-progress-fill',
-                style: {
-                  width:
-                    scanProgress && scanProgress.total > 0
-                      ? `${Math.min(100, Math.round((scanProgress.completed / scanProgress.total) * 100))}%`
-                      : '12%',
-                },
-              }),
-            ),
-          ),
-        ),
-
       React.createElement(
         'div',
         { className: 'ac-scroll-body' },
@@ -788,7 +1024,7 @@ export function CleanerPanel() {
             React.createElement(
               'div',
               { className: 'ac-num ac-display', style: { fontSize: 24, fontWeight: 600, marginTop: 6 } },
-              data ? formatBytes(totalDisk) : '--',
+              isStreaming || data ? `${formatBytes(totalDisk)}${isStreaming ? '+' : ''}` : '--',
             ),
           ),
           React.createElement(
@@ -805,7 +1041,7 @@ export function CleanerPanel() {
                 className: 'ac-num ac-display',
                 style: { fontSize: 24, fontWeight: 600, marginTop: 6, color: 'var(--ac-success-text)' },
               },
-              data ? formatBytes(recBytes) : '--',
+              isStreaming || data ? `${formatBytes(recBytes)}${isStreaming ? '+' : ''}` : '--',
             ),
           ),
           React.createElement(
@@ -818,7 +1054,7 @@ export function CleanerPanel() {
                 className: 'ac-num ac-display',
                 style: { fontSize: 24, fontWeight: 600, marginTop: 6, color: 'var(--ac-accent)' },
               },
-              data ? formatBytes(totalReclaim) : '--',
+              isStreaming || data ? `${formatBytes(totalReclaim)}${isStreaming ? '+' : ''}` : '--',
             ),
           ),
         ),
@@ -857,6 +1093,13 @@ export function CleanerPanel() {
             t,
             lang,
             loading,
+            isStreaming,
+            showSkeleton,
+            streamCompleted: streamState.completed,
+            streamTotal: streamState.total,
+            activeAgents: streamState.activeAgents,
+            highlightedItemIds,
+            settlingFading,
             busy,
             exemptHours,
             agents,

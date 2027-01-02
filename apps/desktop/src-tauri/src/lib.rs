@@ -11,6 +11,7 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         .commands(collect_commands![
             commands::get_overview,
             commands::get_scan_progress,
+            commands::get_scan_stream,
             commands::get_disk_space,
             commands::scan,
             commands::clean,

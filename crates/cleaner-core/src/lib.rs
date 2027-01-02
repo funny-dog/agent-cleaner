@@ -8,9 +8,13 @@ pub mod scanner;
 pub mod targets;
 pub mod trash;
 pub mod types;
+pub mod work_stealing;
 
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 use types::{
-    CleanRecommendation, CleanerContext, OverviewReport, OverviewSummary, ScanOptions, ScanProgress,
+    CleanRecommendation, CleanerContext, OverviewReport, OverviewSummary, ScanOptions,
+    ScanProgress, ScanStreamEvent,
 };
 
 pub fn get_overview(ctx: &CleanerContext, options: &ScanOptions) -> OverviewReport {
@@ -25,10 +29,44 @@ pub fn get_overview_with_progress<F>(
 where
     F: FnMut(ScanProgress) + Send,
 {
-    let agents = scanner::scan_all_with_progress(ctx, options, on_progress);
-    let mcp = mcp_auditor::audit_mcp(ctx);
-    let doctors = doctor::run_all_doctors(ctx);
-    let batches = trash::list_batches(ctx);
+    get_overview_streaming(
+        ctx,
+        options,
+        0,
+        Arc::new(AtomicBool::new(false)),
+        on_progress,
+        |_| {},
+    )
+}
+
+/// Full overview scan that executes agent work-stealing streaming scan concurrently with
+/// MCP auditing, config Doctor checks, and trash enumeration.
+pub fn get_overview_streaming<FP, FS>(
+    ctx: &CleanerContext,
+    options: &ScanOptions,
+    scan_id: u64,
+    cancelled: Arc<AtomicBool>,
+    on_progress: FP,
+    on_stream: FS,
+) -> OverviewReport
+where
+    FP: FnMut(ScanProgress) + Send,
+    FS: FnMut(ScanStreamEvent) + Send,
+{
+    let (agents, mcp, doctors, batches) = std::thread::scope(|s| {
+        let aux_handle = s.spawn(|| {
+            let mcp = mcp_auditor::audit_mcp(ctx);
+            let doctors = doctor::run_all_doctors(ctx);
+            let batches = trash::list_batches(ctx);
+            (mcp, doctors, batches)
+        });
+        let agents =
+            scanner::scan_all_streaming(ctx, options, scan_id, cancelled, on_progress, on_stream);
+        let (mcp, doctors, batches) = aux_handle
+            .join()
+            .expect("auxiliary overview thread panicked");
+        (agents, mcp, doctors, batches)
+    });
 
     let total_disk_usage_bytes = agents.iter().map(|a| a.disk_usage_bytes).sum();
     let total_reclaimable_bytes = agents.iter().map(|a| a.total_bytes).sum();

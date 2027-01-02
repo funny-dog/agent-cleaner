@@ -17,12 +17,14 @@ import {
 } from 'lucide-react';
 import {
   commands,
+  type ActiveAgentProgress,
   type BackupEntry,
   type CleanerConfig_Serialize,
   type DiskSpace,
   type OverviewReport_Serialize,
   type ScanItem,
-  type ScanProgress,
+  type ScanResult,
+  type ScanStreamEvent,
   type TrashManifest,
 } from '../../bindings';
 import { agentLabel, formatBytes, formatTimeAgo, isDiskLow } from '../../utils/format';
@@ -43,6 +45,40 @@ import { TrashTab } from './tabs/TrashTab';
 type Tab = 'cleanup' | 'mcp' | 'doctor' | 'trash' | 'settings';
 
 const PRESET_HOURS = [0, 12, 24, 48, 168];
+const STREAM_MERGE_WINDOW_MS = 140;
+const STREAMING_SORT_LIMIT = 500;
+const SETTLE_HOLD_MS = 450;
+const SETTLE_FADE_MS = 280;
+
+interface StreamDisplayState {
+  agents: ScanResult[];
+  activeAgents: ActiveAgentProgress[];
+  completed: number;
+  total: number;
+  accumulatedDiskBytes: number;
+  accumulatedReclaimableBytes: number;
+  accumulatedRecommendedBytes: number;
+  latestBatchIds: Set<string>;
+}
+
+const EMPTY_STREAM_STATE: StreamDisplayState = {
+  agents: [],
+  activeAgents: [],
+  completed: 0,
+  total: 0,
+  accumulatedDiskBytes: 0,
+  accumulatedReclaimableBytes: 0,
+  accumulatedRecommendedBytes: 0,
+  latestBatchIds: new Set(),
+};
+
+function prefersReducedMotion(): boolean {
+  try {
+    return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  } catch {
+    return false;
+  }
+}
 
 export function DashboardView() {
   const [lang, setLang] = useState<Lang>(readStoredLang);
@@ -51,7 +87,9 @@ export function DashboardView() {
   const [config, setConfig] = useState<CleanerConfig_Serialize | null>(null);
   const [backups, setBackups] = useState<BackupEntry[]>([]);
   const [trashBatches, setTrashBatches] = useState<TrashManifest[]>([]);
-  const [scanProgress, setScanProgress] = useState<ScanProgress | null>(null);
+  const [streamState, setStreamState] = useState<StreamDisplayState>(EMPTY_STREAM_STATE);
+  const [settlingIds, setSettlingIds] = useState<Set<string>>(new Set());
+  const [settlingFading, setSettlingFading] = useState<boolean>(false);
   const [selectedAgent, setSelectedAgent] = useState<string>('all');
   const [recFilter, setRecFilter] = useState<'all' | 'recommended' | 'optional' | 'exempt'>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
@@ -67,6 +105,196 @@ export function DashboardView() {
   );
   const loadingRef = useRef(true);
   const prevConfigLangRef = useRef<Lang | null>(null);
+
+  // Consumer-side 140ms coalescing buffer & Stage 3 settle timers (zero 30fps loops)
+  const streamBufRef = useRef({
+    scanId: -1,
+    highestSeq: 0,
+    agentsMap: new Map<string, ScanResult>(),
+    activeAgents: [] as ActiveAgentProgress[],
+    completed: 0,
+    total: 0,
+    accumulatedDiskBytes: 0,
+    accumulatedReclaimableBytes: 0,
+    accumulatedRecommendedBytes: 0,
+    pendingBatchIds: new Set<string>(),
+    lastFlushedBatchIds: new Set<string>(),
+    hasEmittedFirstBatch: false,
+    hadStreamedData: false,
+    flushTimer: null as number | null,
+    settleHoldTimer: null as number | null,
+    settleFadeTimer: null as number | null,
+  });
+
+  const clearSettleTimers = () => {
+    const buf = streamBufRef.current;
+    if (buf.settleHoldTimer !== null) {
+      window.clearTimeout(buf.settleHoldTimer);
+      buf.settleHoldTimer = null;
+    }
+    if (buf.settleFadeTimer !== null) {
+      window.clearTimeout(buf.settleFadeTimer);
+      buf.settleFadeTimer = null;
+    }
+  };
+
+  const resetStreamBuffer = () => {
+    const buf = streamBufRef.current;
+    if (buf.flushTimer !== null) {
+      window.clearTimeout(buf.flushTimer);
+      buf.flushTimer = null;
+    }
+    clearSettleTimers();
+    buf.agentsMap.clear();
+    buf.activeAgents = [];
+    buf.completed = 0;
+    buf.total = 0;
+    buf.accumulatedDiskBytes = 0;
+    buf.accumulatedReclaimableBytes = 0;
+    buf.accumulatedRecommendedBytes = 0;
+    buf.pendingBatchIds.clear();
+    buf.lastFlushedBatchIds.clear();
+    buf.hasEmittedFirstBatch = false;
+    buf.hadStreamedData = false;
+    setStreamState(EMPTY_STREAM_STATE);
+    setSettlingIds(new Set());
+    setSettlingFading(false);
+  };
+
+  const flushStreamBuffer = () => {
+    const buf = streamBufRef.current;
+    if (buf.flushTimer !== null) {
+      window.clearTimeout(buf.flushTimer);
+      buf.flushTimer = null;
+    }
+    const batchIds = new Set(buf.pendingBatchIds);
+    buf.pendingBatchIds.clear();
+    if (batchIds.size > 0) {
+      buf.lastFlushedBatchIds = batchIds;
+    }
+    const agents = [...buf.agentsMap.values()];
+    if (agents.length > 0 || buf.activeAgents.some((a) => (a.partialBytes ?? 0) > 0)) {
+      buf.hadStreamedData = true;
+    }
+    setStreamState({
+      agents,
+      activeAgents: [...buf.activeAgents],
+      completed: buf.completed,
+      total: buf.total,
+      accumulatedDiskBytes: buf.accumulatedDiskBytes,
+      accumulatedReclaimableBytes: buf.accumulatedReclaimableBytes,
+      accumulatedRecommendedBytes: buf.accumulatedRecommendedBytes,
+      latestBatchIds: batchIds.size > 0 ? batchIds : new Set(buf.lastFlushedBatchIds),
+    });
+  };
+
+  const triggerFinalSettleHighlight = (finalBatchIds: Set<string>) => {
+    clearSettleTimers();
+    if (finalBatchIds.size === 0 || prefersReducedMotion()) {
+      setSettlingIds(new Set());
+      setSettlingFading(false);
+      return;
+    }
+    setSettlingIds(new Set(finalBatchIds));
+    setSettlingFading(false);
+    const buf = streamBufRef.current;
+    buf.settleHoldTimer = window.setTimeout(() => {
+      buf.settleHoldTimer = null;
+      setSettlingFading(true);
+      buf.settleFadeTimer = window.setTimeout(() => {
+        buf.settleFadeTimer = null;
+        setSettlingIds(new Set());
+        setSettlingFading(false);
+      }, SETTLE_FADE_MS);
+    }, SETTLE_HOLD_MS);
+  };
+
+  const handleStreamEvent = (ev: ScanStreamEvent) => {
+    const buf = streamBufRef.current;
+    const evScanId = ev.scanId ?? 0;
+    const evSeq = ev.sequence ?? 0;
+
+    if (ev.phase === 'started') {
+      if (evScanId < buf.scanId) return;
+      if (buf.flushTimer !== null) {
+        window.clearTimeout(buf.flushTimer);
+        buf.flushTimer = null;
+      }
+      clearSettleTimers();
+      buf.scanId = evScanId;
+      buf.highestSeq = evSeq;
+      buf.agentsMap.clear();
+      buf.activeAgents = [...ev.activeAgents];
+      buf.completed = ev.completed;
+      buf.total = ev.total;
+      buf.accumulatedDiskBytes = 0;
+      buf.accumulatedReclaimableBytes = 0;
+      buf.accumulatedRecommendedBytes = 0;
+      buf.pendingBatchIds.clear();
+      buf.lastFlushedBatchIds.clear();
+      buf.hasEmittedFirstBatch = false;
+      buf.hadStreamedData = false;
+      setSettlingIds(new Set());
+      setSettlingFading(false);
+      return;
+    }
+
+    if (evScanId < buf.scanId) return;
+    if (evScanId === buf.scanId && evSeq <= buf.highestSeq) return;
+    if (evScanId > buf.scanId) {
+      buf.scanId = evScanId;
+      buf.agentsMap.clear();
+      buf.pendingBatchIds.clear();
+      buf.lastFlushedBatchIds.clear();
+      buf.hasEmittedFirstBatch = false;
+      buf.hadStreamedData = false;
+    }
+    buf.highestSeq = evSeq;
+
+    for (const res of ev.completedAgents) {
+      buf.agentsMap.set(res.agent, res);
+      for (const it of res.items) {
+        buf.pendingBatchIds.add(it.id);
+      }
+    }
+    buf.activeAgents = [...ev.activeAgents];
+    buf.completed = ev.completed;
+    buf.total = ev.total;
+    buf.accumulatedDiskBytes = Math.max(buf.accumulatedDiskBytes, ev.accumulatedDiskBytes ?? 0);
+    buf.accumulatedReclaimableBytes = ev.accumulatedReclaimableBytes ?? buf.accumulatedReclaimableBytes;
+    buf.accumulatedRecommendedBytes = ev.accumulatedRecommendedBytes ?? buf.accumulatedRecommendedBytes;
+
+    if (ev.phase === 'finished') {
+      if (buf.flushTimer !== null) {
+        window.clearTimeout(buf.flushTimer);
+        buf.flushTimer = null;
+      }
+      // Capture trailing un-flushed items (or latest flushed batch) for Stage 3 natural settle
+      if (buf.hadStreamedData) {
+        const trailing =
+          buf.pendingBatchIds.size > 0
+            ? new Set(buf.pendingBatchIds)
+            : new Set(buf.lastFlushedBatchIds);
+        buf.pendingBatchIds.clear();
+        buf.lastFlushedBatchIds = trailing;
+      } else {
+        buf.pendingBatchIds.clear();
+        buf.lastFlushedBatchIds.clear();
+      }
+      return;
+    }
+
+    const hasMeaningfulUpdate =
+      ev.completedAgents.length > 0 || ev.activeAgents.some((a) => (a.partialBytes ?? 0) > 0);
+    if (!buf.hasEmittedFirstBatch && hasMeaningfulUpdate) {
+      buf.hasEmittedFirstBatch = true;
+      flushStreamBuffer();
+      return;
+    }
+    if (buf.flushTimer === null && hasMeaningfulUpdate) {
+      buf.flushTimer = window.setTimeout(flushStreamBuffer, STREAM_MERGE_WINDOW_MS);
+    }
+  };
 
   const t = DICT[lang];
 
@@ -101,7 +329,7 @@ export function DashboardView() {
     loadingRef.current = true;
     setLoading(true);
     if (!preserveProgress) {
-      setScanProgress(null);
+      resetStreamBuffer();
     }
     try {
       void commands.getDiskSpace().then((r) => r.status === 'ok' && setDisk(r.data));
@@ -123,6 +351,9 @@ export function DashboardView() {
       }
 
       if (ovRes.status === 'ok') {
+        const buf = streamBufRef.current;
+        const hadStreamed = buf.hadStreamedData;
+        const finalSettleBatch = hadStreamed ? new Set(buf.lastFlushedBatchIds) : new Set<string>();
         setOverview(ovRes.data);
         setSelectedAgent((prev) =>
           prev === 'all' || ovRes.data.agents.some((a) => a.agent === prev) ? prev : 'all',
@@ -141,27 +372,35 @@ export function DashboardView() {
           }
           setSelectedIds(recIds);
         }
+        // Only play Stage 3 settling highlight if scan genuinely streamed; never fake-animate cache hits!
+        if (hadStreamed && finalSettleBatch.size > 0) {
+          triggerFinalSettleHighlight(finalSettleBatch);
+        }
       } else {
         setBanner({ kind: 'error', text: ovRes.error });
       }
     } finally {
       loadingRef.current = false;
       setLoading(false);
-      setScanProgress(null);
+      if (streamBufRef.current.flushTimer !== null) {
+        window.clearTimeout(streamBufRef.current.flushTimer);
+        streamBufRef.current.flushTimer = null;
+      }
+      setStreamState(EMPTY_STREAM_STATE);
     }
   };
 
   useEffect(() => {
     let active = true;
     const init = async () => {
-      const [cfgRes, progRes] = await Promise.all([
+      const [cfgRes, streamRes] = await Promise.all([
         commands.getConfig(),
-        commands.getScanProgress(),
+        commands.getScanStream(),
       ]);
       if (!active) return;
-      const hasActiveProgress = progRes.status === 'ok' && progRes.data !== null;
-      if (hasActiveProgress) {
-        setScanProgress(progRes.data);
+      const hasActiveStream = streamRes.status === 'ok' && streamRes.data !== null;
+      if (hasActiveStream && streamRes.data) {
+        handleStreamEvent(streamRes.data);
       }
       let initialHours = exemptHours;
       let initialLang = lang;
@@ -176,7 +415,7 @@ export function DashboardView() {
         }
       }
       void commands.setTrayLanguage(initialLang);
-      await refreshAll(initialHours, initialLang, false, false, hasActiveProgress);
+      await refreshAll(initialHours, initialLang, false, false, hasActiveStream);
     };
     void init();
 
@@ -190,7 +429,7 @@ export function DashboardView() {
 
     const unlistenOverview = listen<OverviewReport_Serialize>('cleaner://overview-updated', (e) => {
       setOverview(e.payload);
-      setScanProgress(null);
+      setStreamState(EMPTY_STREAM_STATE);
       setSelectedAgent((prev) =>
         prev === 'all' || e.payload.agents.some((a) => a.agent === prev) ? prev : 'all',
       );
@@ -200,8 +439,8 @@ export function DashboardView() {
         void refreshAuxiliary();
       }
     });
-    const unlistenProgress = listen<ScanProgress>('cleaner://scan-progress', (e) => {
-      setScanProgress(e.payload);
+    const unlistenStream = listen<ScanStreamEvent>('cleaner://scan-stream', (e) => {
+      handleStreamEvent(e.payload);
     });
     const unlistenConfig = listen<CleanerConfig_Serialize>('cleaner://config-updated', (e) => {
       setConfig(e.payload);
@@ -216,9 +455,13 @@ export function DashboardView() {
     return () => {
       active = false;
       window.clearInterval(timer);
+      if (streamBufRef.current.flushTimer !== null) {
+        window.clearTimeout(streamBufRef.current.flushTimer);
+      }
+      clearSettleTimers();
       window.removeEventListener('storage', onStorage);
       void unlistenOverview.then((fn) => fn());
-      void unlistenProgress.then((fn) => fn());
+      void unlistenStream.then((fn) => fn());
       void unlistenConfig.then((fn) => fn());
     };
     // Mount-only: avoid rescanning when toggling display language.
@@ -241,9 +484,26 @@ export function DashboardView() {
     void commands.setTrayLanguage(next);
   };
 
+  const hasStreamedData =
+    loading &&
+    (streamState.agents.length > 0 ||
+      streamState.activeAgents.some((a) => (a.partialBytes ?? 0) > 0));
+  const isStreaming = loading && hasStreamedData;
+  const showSkeleton = loading && !hasStreamedData && !overview;
+
+  const displayAgents = useMemo<ScanResult[]>(
+    () => (isStreaming ? streamState.agents : (overview?.agents ?? [])),
+    [isStreaming, streamState.agents, overview],
+  );
+
   const rawItems = useMemo<ScanItem[]>(
-    () => overview?.agents.flatMap((a) => a.items) ?? [],
-    [overview],
+    () => displayAgents.flatMap((a) => a.items),
+    [displayAgents],
+  );
+
+  const highlightedItemIds = useMemo<ReadonlySet<string>>(
+    () => (isStreaming ? streamState.latestBatchIds : settlingIds),
+    [isStreaming, streamState.latestBatchIds, settlingIds],
   );
 
   const allItems = useMemo<ScanItem[]>(() => {
@@ -260,6 +520,19 @@ export function DashboardView() {
           : true,
       );
 
+    // Large-list protection (>500 items during streaming): avoid full-table re-sort on every
+    // 140ms batch; surface newly settled items at the top and defer full sort until settled.
+    if (isStreaming && filtered.length > STREAMING_SORT_LIMIT) {
+      const recent: ScanItem[] = [];
+      const rest: ScanItem[] = [];
+      for (const item of filtered) {
+        if (streamState.latestBatchIds.has(item.id)) recent.push(item);
+        else rest.push(item);
+      }
+      recent.sort((a, b) => (b.sizeBytes ?? 0) - (a.sizeBytes ?? 0));
+      return [...recent, ...rest];
+    }
+
     const rank = (r: ScanItem['recommendation']) =>
       r === 'recommended' ? 0 : r === 'optional' ? 1 : 2;
 
@@ -267,7 +540,7 @@ export function DashboardView() {
       (a, b) =>
         rank(a.recommendation) - rank(b.recommendation) || (b.sizeBytes ?? 0) - (a.sizeBytes ?? 0),
     );
-  }, [rawItems, selectedAgent, recFilter, searchQuery]);
+  }, [rawItems, selectedAgent, recFilter, searchQuery, isStreaming, streamState.latestBatchIds]);
 
   const selectedBytes = useMemo(
     () =>
@@ -834,27 +1107,44 @@ export function DashboardView() {
   };
 
   const summary = overview?.summary;
-  const diskBreakdownAgents = useMemo(
-    () =>
-      (overview?.agents ?? [])
-        .filter((a) => (a.diskUsageBytes ?? 0) > 0)
-        .sort(
-          (a, b) =>
-            (b.diskUsageBytes ?? 0) - (a.diskUsageBytes ?? 0) ||
-            (b.totalBytes ?? 0) - (a.totalBytes ?? 0) ||
-            a.agent.localeCompare(b.agent),
-        ),
-    [overview],
-  );
+  const displayTotalDiskBytes = isStreaming
+    ? streamState.accumulatedDiskBytes
+    : (summary?.totalDiskUsageBytes ?? 0);
+  const displayRecommendedBytes = isStreaming
+    ? streamState.accumulatedRecommendedBytes
+    : (summary?.recommendedBytes ?? 0);
+
+  const diskBreakdownAgents = useMemo(() => {
+    const list: ScanResult[] = [...displayAgents];
+    if (isStreaming) {
+      const existingIds = new Set(list.map((a) => a.agent));
+      for (const act of streamState.activeAgents) {
+        if (!existingIds.has(act.agent) && (act.partialBytes ?? 0) > 0) {
+          list.push({
+            agent: act.agent,
+            items: [],
+            totalBytes: 0,
+            diskUsageBytes: act.partialBytes ?? 0,
+            scannedAt: null,
+          });
+        }
+      }
+    }
+    return list
+      .filter((a) => (a.diskUsageBytes ?? 0) > 0)
+      .sort(
+        (a, b) =>
+          (b.diskUsageBytes ?? 0) - (a.diskUsageBytes ?? 0) ||
+          (b.totalBytes ?? 0) - (a.totalBytes ?? 0) ||
+          a.agent.localeCompare(b.agent),
+      );
+  }, [displayAgents, isStreaming, streamState.activeAgents]);
+
   const recCount = rawItems.filter((i) => i.recommendation === 'recommended').length;
   const optCount = rawItems.filter((i) => i.recommendation === 'optional').length;
   const exemptCount = rawItems.filter((i) => i.recommendation === 'exempt').length;
   const mcpAttentionCount =
     (overview?.mcp.orphanProcesses.length ?? 0) + (overview?.mcp.conflicts?.length ?? 0);
-  const progressPct =
-    scanProgress && scanProgress.total > 0
-      ? Math.min(100, Math.round((scanProgress.completed / scanProgress.total) * 100))
-      : 0;
 
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-canvas text-ink">
@@ -926,49 +1216,6 @@ export function DashboardView() {
       </header>
 
       <div className="relative flex min-h-0 flex-1 flex-col">
-        {loading && (
-          <div
-            role="status"
-            aria-live="polite"
-            className="absolute inset-0 z-20 flex items-center justify-center bg-canvas/80 px-6 backdrop-blur-[3px]"
-          >
-            <div className="panel flex w-full max-w-md flex-col items-center px-8 py-7 text-center">
-              <div className="relative flex h-20 w-20 items-center justify-center">
-                <div className="absolute inset-0 animate-spin rounded-full border-[3px] border-accent/15 border-t-accent" />
-                <div
-                  className="absolute inset-2.5 animate-spin rounded-full border-2 border-agent-ochre/15 border-b-agent-ochre"
-                  style={{ animationDirection: 'reverse', animationDuration: '1.25s' }}
-                />
-                <div className="flex h-10 w-10 items-center justify-center rounded-full bg-accent-soft text-accent ring-1 ring-accent/20">
-                  <Sparkles className="h-5 w-5" />
-                </div>
-              </div>
-              <p className="mt-4 font-display text-xl font-medium tracking-tight">
-                {overview ? t.rescanningTitle : t.scanningTitle}
-              </p>
-              <p className="mt-1.5 text-xs leading-relaxed text-muted">{t.scanningSubtitle}</p>
-              <div className="mt-4 w-full">
-                <div className="h-1.5 w-full overflow-hidden rounded-full bg-line-soft">
-                  <div
-                    className="h-full rounded-full bg-accent transition-all duration-200"
-                    style={{ width: `${Math.max(6, progressPct)}%` }}
-                  />
-                </div>
-                <p className="mt-2 truncate font-mono text-[11px] text-subtle tabular-nums">
-                  {scanProgress
-                    ? t.progressStatus(
-                        agentLabel(scanProgress.agent),
-                        scanProgress.completed,
-                        scanProgress.total,
-                        formatBytes(scanProgress.currentBytes),
-                      )
-                    : t.progressPreparing}
-                </p>
-              </div>
-            </div>
-          </div>
-        )}
-
         <div className="mx-auto grid w-full max-w-[1440px] grid-cols-2 gap-4 px-6 pt-5 lg:grid-cols-5">
           <div className="panel p-5">
             <div className="flex items-center justify-between text-xs font-medium text-muted">
@@ -1002,10 +1249,12 @@ export function DashboardView() {
               </span>
             </div>
             <div className="mt-3 text-[28px] font-medium tracking-[-0.03em] text-ink tabular-nums">
-              {summary ? formatBytes(summary.totalDiskUsageBytes) : '--'}
+              {isStreaming || summary
+                ? `${formatBytes(displayTotalDiskBytes)}${isStreaming ? '+' : ''}`
+                : '--'}
             </div>
             <div className="mt-1 text-[11px] text-subtle">
-              {t.ecosystemCount(overview?.agents.length ?? 0)}
+              {t.ecosystemCount(diskBreakdownAgents.length)}
             </div>
           </div>
 
@@ -1017,7 +1266,9 @@ export function DashboardView() {
               </span>
             </div>
             <div className="mt-3 text-[28px] font-medium tracking-[-0.03em] text-accent-strong tabular-nums">
-              {summary ? formatBytes(summary.recommendedBytes) : '--'}
+              {isStreaming || summary
+                ? `${formatBytes(displayRecommendedBytes)}${isStreaming ? '+' : ''}`
+                : '--'}
             </div>
             <div className="mt-1 text-[11px] text-subtle">{t.recItemsCount(recCount)}</div>
           </div>
@@ -1119,13 +1370,20 @@ export function DashboardView() {
         )}
 
         <main className="mx-auto min-h-0 w-full max-w-[1440px] flex-1 overflow-y-auto px-6 py-5">
-          {tab === 'cleanup' && (overview || !loading) && (
+          {tab === 'cleanup' && (
             <CleanupTab
               t={t}
               loading={loading}
+              isStreaming={isStreaming}
+              showSkeleton={showSkeleton}
+              streamCompleted={streamState.completed}
+              streamTotal={streamState.total}
+              activeAgents={streamState.activeAgents}
+              highlightedItemIds={highlightedItemIds}
+              settlingFading={settlingFading}
               busy={busy}
               config={config}
-              totalDiskUsageBytes={summary?.totalDiskUsageBytes ?? 0}
+              totalDiskUsageBytes={displayTotalDiskBytes}
               diskBreakdownAgents={diskBreakdownAgents}
               rawItems={rawItems}
               allItems={allItems}

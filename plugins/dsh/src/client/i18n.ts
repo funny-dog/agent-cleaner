@@ -35,6 +35,12 @@ export const DICT = {
     scanningSubtitle: '正在检测各工具磁盘缓存、MCP 僵尸进程与配置文件',
     progressStatus: (agent: string, completed: number, total: number, size: string) =>
       `正在扫描 ${agent} (${completed}/${total}) · 已发现可释放 ${size}`,
+    streamSkeletonPill: '正在并行扫描 AI Agent 目录…',
+    streamScanningRow: '正在扫描目录与缓存…',
+    streamActiveBadge: '扫描中',
+    streamUpdatedBadge: '刚更新',
+    streamLiveProgress: (completed: number, total: number, activeCount: number) =>
+      `实时流式扫描 ${completed}/${total}${activeCount > 0 ? ` · ${activeCount} 个工具正在统计` : ''}`,
     totalDisk: 'Agent 总占用',
     diskSpace: '磁盘剩余空间',
     diskSpaceHint: (total: string, pct: number) => `共 ${total} · 已用 ${pct}%`,
@@ -146,6 +152,12 @@ export const DICT = {
     scanningSubtitle: 'Inspecting disk caches, orphan MCP processes, and config files',
     progressStatus: (agent: string, completed: number, total: number, size: string) =>
       `Scanning ${agent} (${completed}/${total}) · ${size} reclaimable`,
+    streamSkeletonPill: 'Scanning AI Agent directories…',
+    streamScanningRow: 'Scanning directories & caches…',
+    streamActiveBadge: 'Scanning',
+    streamUpdatedBadge: 'Updated',
+    streamLiveProgress: (completed: number, total: number, activeCount: number) =>
+      `Live streaming scan ${completed}/${total}${activeCount > 0 ? ` · ${activeCount} active` : ''}`,
     totalDisk: 'Total Disk Usage',
     diskSpace: 'Free Disk Space',
     diskSpaceHint: (total: string, pct: number) => `of ${total} · ${pct}% used`,

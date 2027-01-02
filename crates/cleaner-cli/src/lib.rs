@@ -9,7 +9,7 @@ use cleaner_core::doctor::{fix_doctor_issues, run_all_doctors};
 use cleaner_core::get_overview;
 use cleaner_core::mcp_auditor::{audit_mcp, kill_orphan_process};
 use cleaner_core::mcp_server::run_stdio_server;
-use cleaner_core::scanner::{clean, scan_all, scan_all_with_progress};
+use cleaner_core::scanner::{clean, scan_all, scan_all_streaming, scan_all_with_progress};
 use cleaner_core::trash::{
     delete_backup, list_backups, list_batches, prune_backups, prune_trash, purge_all, purge_batch,
     restore_backup, restore_batch,
@@ -20,6 +20,8 @@ use cleaner_core::types::{
 use comfy_table::{presets::UTF8_FULL_CONDENSED, Table};
 use dialoguer::{Confirm, MultiSelect, Select};
 use owo_colors::OwoColorize;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 
 #[derive(Parser)]
 #[command(
@@ -373,20 +375,46 @@ fn execute_scan(
         agent_filter,
         lang: Some(parsed_lang),
     };
-    let results = scan_all_with_progress(ctx, &opts, |prog| {
-        if progress_json {
-            if let Ok(line) = serde_json::to_string(&prog) {
-                eprintln!("{line}");
+    let results = if progress_json {
+        scan_all_streaming(
+            ctx,
+            &opts,
+            1,
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+            |ev| {
+                let stage_bytes: u64 = ev.completed_agents.iter().map(|r| r.total_bytes).sum();
+                let payload = serde_json::json!({
+                    "completed": ev.completed,
+                    "total": ev.total,
+                    "agent": ev.current_agent,
+                    "currentBytes": stage_bytes,
+                    "scanId": ev.scan_id,
+                    "sequence": ev.sequence,
+                    "phase": ev.phase,
+                    "completedAgents": ev.completed_agents,
+                    "activeAgents": ev.active_agents,
+                    "accumulatedDiskBytes": ev.accumulated_disk_bytes,
+                    "accumulatedReclaimableBytes": ev.accumulated_reclaimable_bytes,
+                    "accumulatedRecommendedBytes": ev.accumulated_recommended_bytes,
+                });
+                if let Ok(line) = serde_json::to_string(&payload) {
+                    eprintln!("{line}");
+                }
+            },
+        )
+    } else {
+        scan_all_with_progress(ctx, &opts, |prog| {
+            if show_tty_progress {
+                use std::io::Write;
+                eprint!(
+                    "\rScanning [{}/{}] {}...          ",
+                    prog.completed, prog.total, prog.agent
+                );
+                let _ = std::io::stderr().flush();
             }
-        } else if show_tty_progress {
-            use std::io::Write;
-            eprint!(
-                "\rScanning [{}/{}] {}...          ",
-                prog.completed, prog.total, prog.agent
-            );
-            let _ = std::io::stderr().flush();
-        }
-    });
+        })
+    };
     if show_tty_progress {
         use std::io::Write;
         eprint!("\r                                                  \r");

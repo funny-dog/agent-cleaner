@@ -3,11 +3,9 @@ use cleaner_core::config::{
     save_config as core_save_config, CleanerConfig,
 };
 use cleaner_core::doctor::{fix_doctor_issues, run_all_doctors};
-use cleaner_core::get_overview_with_progress;
+use cleaner_core::get_overview_streaming;
 use cleaner_core::mcp_auditor::{audit_mcp as core_audit_mcp, kill_orphan_process};
-use cleaner_core::scanner::{
-    clean as core_clean, scan_all_with_progress as core_scan_all_with_progress,
-};
+use cleaner_core::scanner::{clean as core_clean, scan_all_streaming as core_scan_all_streaming};
 use cleaner_core::trash::{
     delete_backup as core_delete_backup, list_backups as core_list_backups, list_batches,
     prune_backups as core_prune_backups, prune_trash as core_prune_trash, purge_all, purge_batch,
@@ -17,16 +15,18 @@ use cleaner_core::types::{
     BackupEntry, BackupRestoreReport, CleanOptions, CleanRecommendation, CleanReport,
     CleanerContext, DoctorFixReport, DoctorReport, KillProcessResult, Language, McpAuditReport,
     OverviewReport, PruneBackupsReport, PruneTrashReport, RestoreReport, ScanOptions, ScanProgress,
-    ScanResult, TrashManifest,
+    ScanResult, ScanStreamEvent, TrashManifest,
 };
 use std::collections::HashSet;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::tray::{open_dashboard_window, update_tray_menu, update_tray_summary};
 
 pub const SCAN_PROGRESS_EVENT: &str = "cleaner://scan-progress";
+pub const SCAN_STREAM_EVENT: &str = "cleaner://scan-stream";
 pub const OVERVIEW_UPDATED_EVENT: &str = "cleaner://overview-updated";
 pub const CONFIG_UPDATED_EVENT: &str = "cleaner://config-updated";
 
@@ -118,7 +118,9 @@ impl OverviewCache {
 #[derive(Default)]
 pub struct ScanProgressInner {
     pub active_scan_id: u64,
+    pub cancel_flag: Option<Arc<AtomicBool>>,
     pub progress: Option<ScanProgress>,
+    pub stream: Option<ScanStreamEvent>,
 }
 
 #[derive(Default)]
@@ -233,13 +235,19 @@ fn apply_clean_to_overview(
     }
 }
 
-fn begin_progress_scan(app: &AppHandle) -> u64 {
+fn begin_progress_scan(app: &AppHandle) -> (u64, Arc<AtomicBool>) {
+    let cancel_flag = Arc::new(AtomicBool::new(false));
     if let Ok(mut guard) = app.state::<ScanProgressState>().0.lock() {
+        if let Some(prev_cancel) = guard.cancel_flag.take() {
+            prev_cancel.store(true, Ordering::Relaxed);
+        }
         guard.active_scan_id = guard.active_scan_id.wrapping_add(1);
+        guard.cancel_flag = Some(Arc::clone(&cancel_flag));
         guard.progress = None;
-        guard.active_scan_id
+        guard.stream = None;
+        (guard.active_scan_id, cancel_flag)
     } else {
-        0
+        (0, cancel_flag)
     }
 }
 
@@ -259,10 +267,28 @@ fn emit_progress(app: &AppHandle, scan_id: u64, progress: &ScanProgress) {
     }
 }
 
+fn emit_stream(app: &AppHandle, scan_id: u64, event: &ScanStreamEvent) {
+    let is_active = if let Ok(mut guard) = app.state::<ScanProgressState>().0.lock() {
+        if guard.active_scan_id == scan_id {
+            guard.stream = Some(event.clone());
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if is_active {
+        let _ = app.emit(SCAN_STREAM_EVENT, event);
+    }
+}
+
 fn clear_progress(app: &AppHandle, scan_id: u64) {
     if let Ok(mut guard) = app.state::<ScanProgressState>().0.lock() {
         if guard.active_scan_id == scan_id {
             guard.progress = None;
+            guard.stream = None;
+            guard.cancel_flag = None;
         }
     }
 }
@@ -272,12 +298,15 @@ pub async fn refresh_overview_from_config(
     emit_progress_events: bool,
 ) -> Result<(CleanerConfig, OverviewReport), String> {
     let scan_epoch = app.state::<OverviewCache>().bump_epoch();
-    let scan_id = if emit_progress_events {
-        Some(begin_progress_scan(app))
+    let (scan_id, cancel_flag) = if emit_progress_events {
+        let (id, flag) = begin_progress_scan(app);
+        (Some(id), flag)
     } else {
-        None
+        (None, Arc::new(AtomicBool::new(false)))
     };
     let app_for_progress = app.clone();
+    let app_for_stream = app.clone();
+    let cancel_for_scan = Arc::clone(&cancel_flag);
     let (cfg, report) = tokio::task::spawn_blocking(move || {
         let context = ctx();
         let cfg = load_config(&context);
@@ -286,11 +315,22 @@ pub async fn refresh_overview_from_config(
             agent_filter: None,
             lang: Some(cfg.lang),
         };
-        let mut overview = get_overview_with_progress(&context, &opts, |progress| {
-            if let Some(id) = scan_id {
-                emit_progress(&app_for_progress, id, &progress);
-            }
-        });
+        let mut overview = get_overview_streaming(
+            &context,
+            &opts,
+            scan_id.unwrap_or(0),
+            cancel_for_scan,
+            |progress| {
+                if let Some(id) = scan_id {
+                    emit_progress(&app_for_progress, id, &progress);
+                }
+            },
+            |event| {
+                if let Some(id) = scan_id {
+                    emit_stream(&app_for_stream, id, &event);
+                }
+            },
+        );
         if cfg.auto_prune_trash {
             if let Ok(pruned) = core_prune_trash(
                 &context,
@@ -356,12 +396,22 @@ pub async fn get_overview(
     } else {
         None
     };
-    let scan_id = begin_progress_scan(&app);
+    let (scan_id, cancel_flag) = begin_progress_scan(&app);
     let app_for_progress = app.clone();
+    let app_for_stream = app.clone();
     let report = tokio::task::spawn_blocking(move || {
-        get_overview_with_progress(&ctx(), &opts, |progress| {
-            emit_progress(&app_for_progress, scan_id, &progress);
-        })
+        get_overview_streaming(
+            &ctx(),
+            &opts,
+            scan_id,
+            cancel_flag,
+            |progress| {
+                emit_progress(&app_for_progress, scan_id, &progress);
+            },
+            |event| {
+                emit_stream(&app_for_stream, scan_id, &event);
+            },
+        )
     })
     .await
     .map_err(|e| e.to_string())?;
@@ -395,14 +445,36 @@ pub fn get_scan_progress(
 
 #[tauri::command]
 #[specta::specta]
+pub fn get_scan_stream(
+    progress: tauri::State<'_, ScanProgressState>,
+) -> Result<Option<ScanStreamEvent>, String> {
+    progress
+        .0
+        .lock()
+        .map(|g| g.stream.clone())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
 pub async fn scan(app: AppHandle, options: Option<ScanOptions>) -> Result<Vec<ScanResult>, String> {
     let (opts, _) = effective_scan_options(&ctx(), options);
-    let scan_id = begin_progress_scan(&app);
+    let (scan_id, cancel_flag) = begin_progress_scan(&app);
     let app_for_progress = app.clone();
+    let app_for_stream = app.clone();
     let res = tokio::task::spawn_blocking(move || {
-        core_scan_all_with_progress(&ctx(), &opts, |progress| {
-            emit_progress(&app_for_progress, scan_id, &progress);
-        })
+        core_scan_all_streaming(
+            &ctx(),
+            &opts,
+            scan_id,
+            cancel_flag,
+            |progress| {
+                emit_progress(&app_for_progress, scan_id, &progress);
+            },
+            |event| {
+                emit_stream(&app_for_stream, scan_id, &event);
+            },
+        )
     })
     .await
     .map_err(|e| e.to_string())?;

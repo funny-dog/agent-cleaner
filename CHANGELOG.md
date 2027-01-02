@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.4
+
+- perf(core): introduce a bounded 4-worker shared work-stealing pool (`WorkStealingPool`, Local-First LIFO DFS + shallow-end subtree stealing with 8-directory saturation cooldown and strict non-nested locking) plus macOS `getattrlistbulk` batch directory reading with hardlink deduplication, cutting real-world full scan latency by ~3× while eliminating hardlink size inflation (e.g. `~/.cache/uv`).
+- feat(core,cli,desktop,dsh): add 140ms producer/consumer throttled streaming scan events (`ScanStreamEvent` with monotonic `sequence`, active agent partial byte growth, incremental completed batches, and anti-double-counting totals) across `cleaner-core`, `ac scan --progress-json`, Tauri `cleaner://scan-stream`, and DSH SSE `/agent-cleaner/api/progress?stream=1`, with automatic cancellation of superseded scans and concurrent MCP/Doctor execution in `get_overview_streaming`.
+- feat(desktop,dsh): replace blocking full-screen scan overlays with a 3-stage progressive reveal UI — static aligned skeleton rows + diagonal cursor status pill (zero 30fps shimmer timers), live climbing leaderboard with inline continuous-row dashed/solid selection frames (`none/single/top/middle/bottom`) and `>500`-item sort protection, plus natural 450ms/280ms settle fade-out (skipped on instant cache hits and respecting `prefers-reduced-motion`).
+- fix(targets,discovery): audit all built-in and heuristic probes to eliminate false positives and recover missed caches — exclude Agent Cleaner self caches (`dev.agentcleaner.desktop`), tighten `Library/Caches` & `Library/Logs` heuristic discovery so unrelated apps with generic `sessions/` dirs (e.g. `MacEven`) are never flagged, add Electron/Chromium `Cache.noindex`, `Shared Dictionary`, `Service Worker/CacheStorage`, and `Default/` / `Partitions/*` safe cache-only scanning (never touching `Local Storage`, `IndexedDB`, or `Cookies`), consolidate companion directories into parent targets (`claude`, `kimi`, `workbuddy`, `dsh`), and cover missing caches/snapshots/logs across Claude, Codex, Gemini/Antigravity, Kimi, Qoder, WorkBuddy, OpenCode, DSH, and Zed.
+
 ## 0.4.3
 
 - fix(dsh): verify `--version` on external `agent-cleaner` binaries (`~/.local/bin`, `~/.cargo/bin`, `PATH`) before reuse — rejects outdated local binaries older than `PLUGIN_VERSION` (e.g. stale `v0.3.0` CLI) and automatically downloads the matching managed binary into `~/.agent-cleaner/bin/agent-cleaner`, preventing upgraded plugins from silently invoking older unsafe binaries.

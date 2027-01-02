@@ -33,7 +33,7 @@ function readPluginVersion() {
     catch {
         // ignore and fallback
     }
-    return '0.4.3';
+    return '0.4.4';
 }
 export const PLUGIN_VERSION = readPluginVersion();
 export const name = 'agent-cleaner';
@@ -543,6 +543,28 @@ async function runCliJsonWithProgress(config, args, onProgress) {
                         total: parsed.total,
                         agent: parsed.agent,
                         currentBytes: typeof parsed.currentBytes === 'number' ? parsed.currentBytes : 0,
+                        scanId: typeof parsed.scanId === 'number' ? parsed.scanId : undefined,
+                        sequence: typeof parsed.sequence === 'number' ? parsed.sequence : undefined,
+                        phase: parsed.phase === 'started' ||
+                            parsed.phase === 'update' ||
+                            parsed.phase === 'finished'
+                            ? parsed.phase
+                            : undefined,
+                        completedAgents: Array.isArray(parsed.completedAgents)
+                            ? parsed.completedAgents
+                            : undefined,
+                        activeAgents: Array.isArray(parsed.activeAgents)
+                            ? parsed.activeAgents
+                            : undefined,
+                        accumulatedDiskBytes: typeof parsed.accumulatedDiskBytes === 'number'
+                            ? parsed.accumulatedDiskBytes
+                            : undefined,
+                        accumulatedReclaimableBytes: typeof parsed.accumulatedReclaimableBytes === 'number'
+                            ? parsed.accumulatedReclaimableBytes
+                            : undefined,
+                        accumulatedRecommendedBytes: typeof parsed.accumulatedRecommendedBytes === 'number'
+                            ? parsed.accumulatedRecommendedBytes
+                            : undefined,
                     });
                 }
             }
@@ -773,7 +795,23 @@ function registerHttpRoutes(ctx, config, defaultHours) {
         };
         const progressClients = new Set();
         const emitProgress = (next) => {
-            scanProgress = next;
+            // Keep polling snapshot compact (without re-retaining historical incremental arrays),
+            // while streaming the full incremental frame to live SSE subscribers.
+            scanProgress = {
+                active: next.active,
+                completed: next.completed,
+                total: next.total,
+                agent: next.agent,
+                currentBytes: next.currentBytes,
+                updatedAt: next.updatedAt,
+                scanId: next.scanId,
+                sequence: next.sequence,
+                phase: next.phase,
+                activeAgents: next.activeAgents,
+                accumulatedDiskBytes: next.accumulatedDiskBytes,
+                accumulatedReclaimableBytes: next.accumulatedReclaimableBytes,
+                accumulatedRecommendedBytes: next.accumulatedRecommendedBytes,
+            };
             const chunk = `data: ${JSON.stringify(next)}\n\n`;
             for (const client of progressClients) {
                 try {
@@ -939,6 +977,7 @@ function registerHttpRoutes(ctx, config, defaultHours) {
                             return pending;
                     }
                     const epoch = overviewEpoch;
+                    const streamScanId = Date.now();
                     const job = (async () => {
                         await ensureBinaryPath(config);
                         emitProgress({
@@ -948,6 +987,14 @@ function registerHttpRoutes(ctx, config, defaultHours) {
                             agent: '',
                             currentBytes: 0,
                             updatedAt: Date.now(),
+                            scanId: streamScanId,
+                            sequence: 0,
+                            phase: 'started',
+                            completedAgents: [],
+                            activeAgents: [],
+                            accumulatedDiskBytes: 0,
+                            accumulatedReclaimableBytes: 0,
+                            accumulatedRecommendedBytes: 0,
                         });
                         try {
                             const [agents, doctors, mcpAudit, trash] = await Promise.all([
@@ -959,6 +1006,14 @@ function registerHttpRoutes(ctx, config, defaultHours) {
                                         agent: prog.agent,
                                         currentBytes: prog.currentBytes,
                                         updatedAt: Date.now(),
+                                        scanId: streamScanId,
+                                        sequence: prog.sequence,
+                                        phase: prog.phase,
+                                        completedAgents: prog.completedAgents,
+                                        activeAgents: prog.activeAgents,
+                                        accumulatedDiskBytes: prog.accumulatedDiskBytes,
+                                        accumulatedReclaimableBytes: prog.accumulatedReclaimableBytes,
+                                        accumulatedRecommendedBytes: prog.accumulatedRecommendedBytes,
                                     });
                                 }),
                                 runCliJson(config, ['doctor']),

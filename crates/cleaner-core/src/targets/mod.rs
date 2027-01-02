@@ -20,7 +20,27 @@ pub trait AgentTarget: Send + Sync {
     fn claimed_dirs(&self, _ctx: &CleanerContext) -> Vec<PathBuf> {
         Vec::new()
     }
-    fn scan(&self, ctx: &CleanerContext, exempt_hours: u64, lang: Language) -> ScanResult;
+    /// Whether this target's `claimed_dirs` can be pre-indexed in the shared work-stealing pool
+    /// before `scan_with_cache` runs. Targets that inspect directory `atime` first (like
+    /// `ColdCacheTarget`) return `false` to avoid disturbing Linux `relatime`.
+    fn supports_parallel_preindex(&self) -> bool {
+        true
+    }
+    fn scan(&self, ctx: &CleanerContext, exempt_hours: u64, lang: Language) -> ScanResult {
+        let mut cache = DirSizeCache::new();
+        if self.supports_parallel_preindex() {
+            let roots = self.claimed_dirs(ctx);
+            cache.index_roots(&roots);
+        }
+        self.scan_with_cache(ctx, exempt_hours, lang, &mut cache)
+    }
+    fn scan_with_cache(
+        &self,
+        ctx: &CleanerContext,
+        exempt_hours: u64,
+        lang: Language,
+        cache: &mut DirSizeCache,
+    ) -> ScanResult;
 }
 
 fn is_os_metadata_noise(name: &str) -> bool {
@@ -218,6 +238,12 @@ pub(crate) const DESKTOP_CACHE_SUBDIRS: &[(&str, ScanCategory, &str, &str)] = &[
         "desktop HTTP cache",
     ),
     (
+        "Cache.noindex",
+        ScanCategory::Cache,
+        "桌面端 HTTP 缓存 (Cache.noindex)",
+        "desktop HTTP cache (Cache.noindex)",
+    ),
+    (
         "Code Cache",
         ScanCategory::Cache,
         "桌面端 JS 字节码缓存",
@@ -254,6 +280,18 @@ pub(crate) const DESKTOP_CACHE_SUBDIRS: &[(&str, ScanCategory, &str, &str)] = &[
         "desktop DawnGraphite cache",
     ),
     (
+        "Shared Dictionary",
+        ScanCategory::Cache,
+        "桌面端 HTTP 压缩字典缓存",
+        "desktop HTTP shared dictionary cache",
+    ),
+    (
+        "Service Worker/CacheStorage",
+        ScanCategory::Cache,
+        "桌面端 Service Worker 缓存",
+        "desktop Service Worker cache",
+    ),
+    (
         "Crashpad",
         ScanCategory::Log,
         "桌面端崩溃转储日志",
@@ -266,6 +304,88 @@ pub(crate) const DESKTOP_CACHE_SUBDIRS: &[(&str, ScanCategory, &str, &str)] = &[
         "desktop runtime logs",
     ),
 ];
+
+/// Strictly cache-only subdirectories safe to scan inside Chromium `Default/` or `Partitions/<id>/`
+/// profiles (never touches Local Storage, Session Storage, IndexedDB, Cookies, or Login Data).
+pub(crate) const PARTITION_SAFE_CACHE_SUBDIRS: &[(&str, &str, &str)] = &[
+    ("Cache", "HTTP 缓存", "HTTP cache"),
+    ("Cache.noindex", "HTTP 缓存", "HTTP cache"),
+    ("Code Cache", "JS 字节码缓存", "JS code cache"),
+    ("GPUCache", "GPU 缓存", "GPU cache"),
+    (
+        "GraphiteDawnCache",
+        "GraphiteDawn 图形缓存",
+        "GraphiteDawn cache",
+    ),
+    ("DawnWebGPUCache", "DawnWebGPU 图形缓存", "DawnWebGPU cache"),
+    (
+        "DawnGraphiteCache",
+        "DawnGraphite 图形缓存",
+        "DawnGraphite cache",
+    ),
+    (
+        "Shared Dictionary",
+        "HTTP 压缩字典缓存",
+        "HTTP shared dictionary cache",
+    ),
+    (
+        "Service Worker/CacheStorage",
+        "Service Worker 缓存",
+        "Service Worker cache",
+    ),
+];
+
+/// Collect safe cache subdirectories inside `<support_dir>/Default/` and `<support_dir>/Partitions/<name>/`.
+pub(crate) fn collect_partition_cache_dirs(
+    support_dir: &Path,
+) -> Vec<(PathBuf, String, &'static str, &'static str)> {
+    let mut out = Vec::new();
+    let default_dir = support_dir.join("Default");
+    if default_dir.is_dir() {
+        for &(sub, zh_kind, en_kind) in PARTITION_SAFE_CACHE_SUBDIRS {
+            let p = default_dir.join(sub);
+            if p.exists() {
+                out.push((p, "Default".to_string(), zh_kind, en_kind));
+            }
+        }
+        // Also scan nested `Default/Partitions/<part>/` if present (e.g. Codex Chromium shell)
+        let nested_parts = default_dir.join("Partitions");
+        if let Ok(entries) = fs::read_dir(&nested_parts) {
+            for entry in entries.flatten() {
+                let part_dir = entry.path();
+                if !part_dir.is_dir() || entry.file_type().map(|t| t.is_symlink()).unwrap_or(false)
+                {
+                    continue;
+                }
+                let part_name = entry.file_name().to_string_lossy().to_string();
+                for &(sub, zh_kind, en_kind) in PARTITION_SAFE_CACHE_SUBDIRS {
+                    let p = part_dir.join(sub);
+                    if p.exists() {
+                        out.push((p, format!("Default/{part_name}"), zh_kind, en_kind));
+                    }
+                }
+            }
+        }
+    }
+
+    let partitions_dir = support_dir.join("Partitions");
+    if let Ok(entries) = fs::read_dir(&partitions_dir) {
+        for entry in entries.flatten() {
+            let part_dir = entry.path();
+            if !part_dir.is_dir() || entry.file_type().map(|t| t.is_symlink()).unwrap_or(false) {
+                continue;
+            }
+            let part_name = entry.file_name().to_string_lossy().to_string();
+            for &(sub, zh_kind, en_kind) in PARTITION_SAFE_CACHE_SUBDIRS {
+                let p = part_dir.join(sub);
+                if p.exists() {
+                    out.push((p, part_name.clone(), zh_kind, en_kind));
+                }
+            }
+        }
+    }
+    out
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn push_desktop_cache_dirs_cached(
@@ -290,6 +410,25 @@ pub(crate) fn push_desktop_cache_dirs_cached(
             agent,
             &support_dir.join(sub),
             cat.clone(),
+            &desc,
+            ItemStatus::Active,
+            true,
+            exempt_hours,
+            now_ms,
+            lang,
+        );
+    }
+    for (path, part_label, zh_kind, en_kind) in collect_partition_cache_dirs(support_dir) {
+        let desc = match lang {
+            Language::Zh => format!("{zh_app} 分区 ({part_label}) {zh_kind}"),
+            Language::En => format!("{en_app} partition ({part_label}) {en_kind}"),
+        };
+        push_dir_item_cached(
+            items,
+            cache,
+            agent,
+            &path,
+            ScanCategory::Cache,
             &desc,
             ItemStatus::Active,
             true,

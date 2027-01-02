@@ -75,6 +75,11 @@ var DICT = {
     rescanningTitle: "\u6B63\u5728\u91CD\u65B0\u626B\u63CF\u73AF\u5883...",
     scanningSubtitle: "\u6B63\u5728\u68C0\u6D4B\u5404\u5DE5\u5177\u78C1\u76D8\u7F13\u5B58\u3001MCP \u50F5\u5C38\u8FDB\u7A0B\u4E0E\u914D\u7F6E\u6587\u4EF6",
     progressStatus: (agent, completed, total, size) => `\u6B63\u5728\u626B\u63CF ${agent} (${completed}/${total}) \xB7 \u5DF2\u53D1\u73B0\u53EF\u91CA\u653E ${size}`,
+    streamSkeletonPill: "\u6B63\u5728\u5E76\u884C\u626B\u63CF AI Agent \u76EE\u5F55\u2026",
+    streamScanningRow: "\u6B63\u5728\u626B\u63CF\u76EE\u5F55\u4E0E\u7F13\u5B58\u2026",
+    streamActiveBadge: "\u626B\u63CF\u4E2D",
+    streamUpdatedBadge: "\u521A\u66F4\u65B0",
+    streamLiveProgress: (completed, total, activeCount) => `\u5B9E\u65F6\u6D41\u5F0F\u626B\u63CF ${completed}/${total}${activeCount > 0 ? ` \xB7 ${activeCount} \u4E2A\u5DE5\u5177\u6B63\u5728\u7EDF\u8BA1` : ""}`,
     totalDisk: "Agent \u603B\u5360\u7528",
     diskSpace: "\u78C1\u76D8\u5269\u4F59\u7A7A\u95F4",
     diskSpaceHint: (total, pct) => `\u5171 ${total} \xB7 \u5DF2\u7528 ${pct}%`,
@@ -183,6 +188,11 @@ var DICT = {
     rescanningTitle: "Rescanning Environments...",
     scanningSubtitle: "Inspecting disk caches, orphan MCP processes, and config files",
     progressStatus: (agent, completed, total, size) => `Scanning ${agent} (${completed}/${total}) \xB7 ${size} reclaimable`,
+    streamSkeletonPill: "Scanning AI Agent directories\u2026",
+    streamScanningRow: "Scanning directories & caches\u2026",
+    streamActiveBadge: "Scanning",
+    streamUpdatedBadge: "Updated",
+    streamLiveProgress: (completed, total, activeCount) => `Live streaming scan ${completed}/${total}${activeCount > 0 ? ` \xB7 ${activeCount} active` : ""}`,
     totalDisk: "Total Disk Usage",
     diskSpace: "Free Disk Space",
     diskSpaceHint: (total, pct) => `of ${total} \xB7 ${pct}% used`,
@@ -754,6 +764,181 @@ body[data-ds-dark-theme] .ac-dsh-root {
   font-family: var(--ac-font-display);
   letter-spacing: -0.02em;
 }
+.ac-list-panel {
+  border-radius: 14px;
+  border: 1px solid var(--ac-border);
+  background: var(--ac-surface);
+  box-shadow: var(--ac-shadow-card);
+  overflow: hidden;
+}
+.ac-stream-list-row {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 13px 16px;
+  cursor: pointer;
+  border-bottom: 1px solid var(--ac-border);
+  transition: background-color 160ms ease-out, border-color 280ms ease-out;
+}
+.ac-stream-list-row:last-child {
+  border-bottom-color: transparent;
+}
+.ac-stream-list-row:hover {
+  background: var(--ac-surface-hover);
+}
+.ac-stream-list-row[data-frame="single"],
+.ac-stream-list-row[data-frame="top"],
+.ac-stream-list-row[data-frame="middle"],
+.ac-stream-list-row[data-frame="bottom"] {
+  border-bottom-color: transparent;
+  margin-inline: 6px;
+  padding-inline: 10px;
+}
+.ac-stream-list-row[data-frame="single"] {
+  margin-block: 4px;
+  border-radius: 8px;
+}
+.ac-stream-list-row[data-frame="top"] {
+  margin-top: 4px;
+  border-top-left-radius: 8px;
+  border-top-right-radius: 8px;
+}
+.ac-stream-list-row[data-frame="bottom"] {
+  margin-bottom: 4px;
+  border-bottom-left-radius: 8px;
+  border-bottom-right-radius: 8px;
+}
+/* Inset soft divider inside contiguous framed rows (no 1px border gap) */
+.ac-stream-list-row[data-frame="top"]::after,
+.ac-stream-list-row[data-frame="middle"]::after {
+  content: "";
+  position: absolute;
+  left: 38px;
+  right: 12px;
+  bottom: 0;
+  height: 1px;
+  background: var(--ac-border);
+  opacity: 0.55;
+  pointer-events: none;
+}
+.ac-stream-solid[data-frame="single"] {
+  background: var(--ac-accent-soft);
+  border: 1.5px solid var(--ac-accent);
+}
+.ac-stream-solid[data-frame="top"] {
+  background: var(--ac-accent-soft);
+  border-top: 1.5px solid var(--ac-accent);
+  border-left: 1.5px solid var(--ac-accent);
+  border-right: 1.5px solid var(--ac-accent);
+}
+.ac-stream-solid[data-frame="middle"] {
+  background: var(--ac-accent-soft);
+  border-left: 1.5px solid var(--ac-accent);
+  border-right: 1.5px solid var(--ac-accent);
+}
+.ac-stream-solid[data-frame="bottom"] {
+  background: var(--ac-accent-soft);
+  border-bottom: 1.5px solid var(--ac-accent);
+  border-left: 1.5px solid var(--ac-accent);
+  border-right: 1.5px solid var(--ac-accent);
+}
+.ac-stream-dashed {
+  cursor: default;
+}
+.ac-stream-dashed[data-frame="single"] {
+  background: color-mix(in srgb, var(--ac-accent-soft) 65%, transparent);
+  border: 1.25px dashed var(--ac-accent);
+}
+.ac-stream-dashed[data-frame="top"] {
+  background: color-mix(in srgb, var(--ac-accent-soft) 65%, transparent);
+  border-top: 1.25px dashed var(--ac-accent);
+  border-left: 1.25px dashed var(--ac-accent);
+  border-right: 1.25px dashed var(--ac-accent);
+}
+.ac-stream-dashed[data-frame="middle"] {
+  background: color-mix(in srgb, var(--ac-accent-soft) 65%, transparent);
+  border-left: 1.25px dashed var(--ac-accent);
+  border-right: 1.25px dashed var(--ac-accent);
+}
+.ac-stream-dashed[data-frame="bottom"] {
+  background: color-mix(in srgb, var(--ac-accent-soft) 65%, transparent);
+  border-bottom: 1.25px dashed var(--ac-accent);
+  border-left: 1.25px dashed var(--ac-accent);
+  border-right: 1.25px dashed var(--ac-accent);
+}
+.ac-stream-fading {
+  background: transparent !important;
+  border-top-color: transparent !important;
+  border-left-color: transparent !important;
+  border-right-color: transparent !important;
+  border-bottom-color: var(--ac-border) !important;
+  transition: background-color 280ms ease-out, border-color 280ms ease-out !important;
+}
+.ac-stream-fading::after {
+  opacity: 0 !important;
+}
+.ac-skeleton-wrap {
+  position: relative;
+}
+.ac-skeleton-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--ac-border);
+  pointer-events: none;
+}
+.ac-skeleton-row:last-child {
+  border-bottom: none;
+}
+.ac-skeleton-bar {
+  height: 11px;
+  border-radius: 999px;
+  background: var(--ac-track-bg);
+  opacity: 0.75;
+}
+.ac-cursor-pill-wrap {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding-left: 48px;
+  pointer-events: none;
+  user-select: none;
+}
+.ac-cursor-pill {
+  position: relative;
+  display: inline-flex;
+  align-items: flex-start;
+}
+.ac-cursor-pill-tag {
+  margin-top: 10px;
+  margin-left: -3px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: var(--ac-accent-strong);
+  color: var(--ac-on-accent);
+  font-size: 12px;
+  font-weight: 600;
+  box-shadow: 0 6px 18px hsl(18 47% 40% / 0.28);
+  white-space: nowrap;
+}
+.ac-stream-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--ac-accent-border);
+  background: var(--ac-accent-soft);
+  font-size: 12px;
+}
 @media (max-width: 560px) {
   .ac-header-wrap { padding-inline: 16px; }
   .ac-scroll-body { padding-inline: 16px; }
@@ -762,7 +947,7 @@ body[data-ds-dark-theme] .ac-dsh-root {
   .ac-input { min-width: 160px; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .ac-card, .ac-btn, .ac-input, .ac-select { transition: none !important; }
+  .ac-card, .ac-btn, .ac-input, .ac-select, .ac-stream-list-row, .ac-stream-fading { transition: none !important; }
   .ac-spin, .ac-spin-reverse { animation: none !important; }
 }
 `;
@@ -1520,11 +1705,37 @@ function McpTab({
 
 // src/client/tabs/ScanTab.ts
 var import_react4 = __toESM(require("react"), 1);
+function resolveFramePos(index, ids, highlighted) {
+  if (highlighted.size === 0 || index < 0 || index >= ids.length || !highlighted.has(ids[index])) {
+    return "none";
+  }
+  const prev = index > 0 && highlighted.has(ids[index - 1]);
+  const next = index + 1 < ids.length && highlighted.has(ids[index + 1]);
+  if (!prev && !next) return "single";
+  if (!prev && next) return "top";
+  if (prev && next) return "middle";
+  return "bottom";
+}
+var SKELETON_ROWS = [
+  { w1: "42%", w2: "66%", w3: "56px" },
+  { w1: "36%", w2: "58%", w3: "48px" },
+  { w1: "48%", w2: "72%", w3: "62px" },
+  { w1: "34%", w2: "54%", w3: "44px" },
+  { w1: "40%", w2: "62%", w3: "52px" },
+  { w1: "30%", w2: "50%", w3: "46px" }
+];
 function ScanTab(props) {
   const {
     t,
     lang,
     loading,
+    isStreaming,
+    showSkeleton,
+    streamCompleted,
+    streamTotal,
+    activeAgents,
+    highlightedItemIds,
+    settlingFading,
     busy,
     exemptHours,
     agents,
@@ -1553,10 +1764,83 @@ function ScanTab(props) {
   } = props;
   const normPath = (p) => p.replace(/\\/g, "/").toLowerCase();
   const ignoredSet = new Set(ignoredPaths.map(normPath));
+  const qLower = searchQuery.trim().toLowerCase();
+  const visibleActiveAgents = isStreaming ? activeAgents.filter((a) => {
+    if (agentFilter !== "all" && a.agent !== agentFilter) return false;
+    if (qLower && !a.agent.toLowerCase().includes(qLower) && !agentLabel(a.agent).toLowerCase().includes(qLower)) {
+      return false;
+    }
+    return true;
+  }) : [];
+  const activeAgentIds = visibleActiveAgents.map((a) => a.agent);
+  const activeAgentSet = new Set(activeAgentIds);
+  const itemIds = visibleItems.map((it) => it.id);
+  const streamPct = streamTotal > 0 ? Math.min(100, Math.round(streamCompleted / streamTotal * 100)) : 0;
   return import_react4.default.createElement(
     "div",
     { style: { display: "flex", flexDirection: "column", gap: 10 } },
-    agents.length > 0 && import_react4.default.createElement(
+    isStreaming && import_react4.default.createElement(
+      "div",
+      { className: "ac-stream-banner", role: "status", "aria-live": "polite" },
+      import_react4.default.createElement(
+        "div",
+        { style: { display: "flex", alignItems: "center", gap: 8, minWidth: 0 } },
+        import_react4.default.createElement("span", {
+          style: {
+            width: 7,
+            height: 7,
+            borderRadius: 999,
+            background: "var(--ac-accent-strong)",
+            flexShrink: 0
+          }
+        }),
+        import_react4.default.createElement(
+          "span",
+          {
+            className: "ac-num",
+            style: {
+              color: "var(--ac-accent-strong)",
+              fontWeight: 600,
+              overflow: "hidden",
+              textOverflow: "ellipsis",
+              whiteSpace: "nowrap"
+            }
+          },
+          t.streamLiveProgress(streamCompleted, streamTotal, activeAgents.length)
+        )
+      ),
+      import_react4.default.createElement(
+        "div",
+        { style: { display: "flex", alignItems: "center", gap: 8, width: 150, flexShrink: 0 } },
+        import_react4.default.createElement(
+          "div",
+          {
+            style: {
+              flex: 1,
+              height: 6,
+              borderRadius: 999,
+              background: "var(--ac-track-bg)",
+              overflow: "hidden"
+            }
+          },
+          import_react4.default.createElement("div", {
+            style: {
+              width: `${Math.max(5, streamPct)}%`,
+              height: "100%",
+              borderRadius: 999,
+              background: "var(--ac-accent-strong)",
+              transition: "width 150ms ease-out"
+            }
+          })
+        ),
+        import_react4.default.createElement(
+          "span",
+          { className: "ac-num", style: { fontSize: 11, color: "var(--ac-accent-strong)" } },
+          `${streamPct}%`
+        )
+      )
+    ),
+    (agents.length > 0 || diskBreakdownAgents.length > 0) && import_react4.default.createElement(
       "div",
       { className: "ac-card" },
       import_react4.default.createElement(
@@ -1571,7 +1855,11 @@ function ScanTab(props) {
           }
         },
         import_react4.default.createElement("span", null, t.breakdownTitle),
-        import_react4.default.createElement("span", { className: "ac-num" }, formatBytes(totalDisk))
+        import_react4.default.createElement(
+          "span",
+          { className: "ac-num" },
+          `${formatBytes(totalDisk)}${isStreaming ? "+" : ""}`
+        )
       ),
       import_react4.default.createElement(
         "div",
@@ -1811,119 +2099,280 @@ function ScanTab(props) {
         )
       )
     ),
-    // Item List
+    // Item List (Stage 1 static skeleton + cursor pill | Stage 2/3 inline continuous-row frames)
     import_react4.default.createElement(
       "div",
-      { style: { display: "flex", flexDirection: "column", gap: 6 } },
-      visibleItems.map((it) => {
-        const checked = selectedIds.has(it.id);
-        return import_react4.default.createElement(
-          "label",
-          {
-            key: it.id,
-            className: "ac-card ac-row-card",
-            style: {
-              borderColor: checked ? "var(--ac-accent)" : void 0,
-              opacity: it.recommendation === "exempt" && !checked ? 0.72 : 1
-            }
-          },
-          import_react4.default.createElement("input", {
-            type: "checkbox",
-            className: "ac-checkbox",
-            checked,
-            onChange: () => toggleItem(it.id)
-          }),
+      { className: "ac-list-panel" },
+      showSkeleton ? import_react4.default.createElement(
+        "div",
+        { className: "ac-skeleton-wrap", role: "status", "aria-live": "polite" },
+        SKELETON_ROWS.map(
+          (row, idx) => import_react4.default.createElement(
+            "div",
+            { key: idx, className: "ac-skeleton-row" },
+            import_react4.default.createElement("div", {
+              style: {
+                width: 16,
+                height: 16,
+                borderRadius: 5,
+                background: "var(--ac-track-bg)",
+                opacity: 0.7,
+                flexShrink: 0
+              }
+            }),
+            import_react4.default.createElement(
+              "div",
+              { style: { flex: 1, display: "flex", flexDirection: "column", gap: 7 } },
+              import_react4.default.createElement("div", { className: "ac-skeleton-bar", style: { width: row.w1 } }),
+              import_react4.default.createElement("div", {
+                className: "ac-skeleton-bar",
+                style: { width: row.w2, height: 9, opacity: 0.5 }
+              })
+            ),
+            import_react4.default.createElement("div", {
+              className: "ac-skeleton-bar",
+              style: { width: row.w3, flexShrink: 0 }
+            })
+          )
+        ),
+        import_react4.default.createElement(
+          "div",
+          { className: "ac-cursor-pill-wrap", "aria-hidden": "true" },
           import_react4.default.createElement(
             "div",
-            { style: { flex: 1, minWidth: 0 } },
+            { className: "ac-cursor-pill" },
+            import_react4.default.createElement(
+              "svg",
+              { width: 13, height: 15, viewBox: "0 0 13 15", fill: "none", style: { flexShrink: 0 } },
+              import_react4.default.createElement("path", {
+                d: "M1.2 1.1L11.6 7.1L6.6 8.6L4.5 13.7L1.2 1.1Z",
+                fill: "var(--ac-accent-strong)",
+                stroke: "var(--ac-on-accent)",
+                strokeWidth: 1.2,
+                strokeLinejoin: "round"
+              })
+            ),
+            import_react4.default.createElement(
+              "div",
+              { className: "ac-cursor-pill-tag" },
+              import_react4.default.createElement("span", {
+                style: {
+                  width: 5,
+                  height: 5,
+                  borderRadius: 999,
+                  background: "var(--ac-on-accent)",
+                  opacity: 0.9
+                }
+              }),
+              t.streamSkeletonPill
+            )
+          )
+        )
+      ) : [
+        ...visibleActiveAgents.map((active, idx) => {
+          const framePos = resolveFramePos(idx, activeAgentIds, activeAgentSet);
+          return import_react4.default.createElement(
+            "div",
+            {
+              key: `active:${active.agent}`,
+              "data-frame": framePos,
+              className: "ac-stream-list-row ac-stream-dashed"
+            },
+            import_react4.default.createElement("span", {
+              "aria-hidden": "true",
+              style: {
+                width: 8,
+                height: 8,
+                marginTop: 5,
+                borderRadius: 999,
+                background: "var(--ac-accent-strong)",
+                flexShrink: 0
+              }
+            }),
+            import_react4.default.createElement(
+              "div",
+              { style: { flex: 1, minWidth: 0 } },
+              import_react4.default.createElement(
+                "div",
+                {
+                  style: {
+                    display: "flex",
+                    flexWrap: "wrap",
+                    alignItems: "center",
+                    gap: 6,
+                    fontSize: 12,
+                    fontWeight: 600
+                  }
+                },
+                import_react4.default.createElement(
+                  "span",
+                  {
+                    className: "ac-pill",
+                    style: { background: "var(--ac-accent-soft)", color: "var(--ac-accent-strong)" }
+                  },
+                  t.streamActiveBadge
+                ),
+                import_react4.default.createElement(
+                  "span",
+                  { style: { color: "var(--ac-accent-strong)" } },
+                  agentLabel(active.agent)
+                ),
+                import_react4.default.createElement(
+                  "span",
+                  { style: { fontWeight: 400, color: "var(--ac-text-secondary)" } },
+                  t.streamScanningRow
+                )
+              )
+            ),
+            import_react4.default.createElement(
+              "div",
+              {
+                className: "ac-num",
+                style: {
+                  fontSize: 12,
+                  fontWeight: 600,
+                  whiteSpace: "nowrap",
+                  color: "var(--ac-accent-strong)"
+                }
+              },
+              active.partialBytes > 0 ? `${formatBytes(active.partialBytes)}+` : "--"
+            )
+          );
+        }),
+        ...visibleItems.map((it, idx) => {
+          const checked = selectedIds.has(it.id);
+          const framePos = resolveFramePos(idx, itemIds, highlightedItemIds);
+          const isHighlighted = framePos !== "none";
+          return import_react4.default.createElement(
+            "label",
+            {
+              key: it.id,
+              "data-frame": framePos,
+              className: `ac-stream-list-row${isHighlighted ? " ac-stream-solid" : ""}${isHighlighted && settlingFading ? " ac-stream-fading" : ""}`,
+              style: {
+                background: !isHighlighted && checked ? "var(--ac-accent-soft)" : void 0,
+                opacity: it.recommendation === "exempt" && !checked ? 0.72 : 1
+              }
+            },
+            import_react4.default.createElement("input", {
+              type: "checkbox",
+              className: "ac-checkbox",
+              checked,
+              onChange: () => toggleItem(it.id)
+            }),
+            import_react4.default.createElement(
+              "div",
+              { style: { flex: 1, minWidth: 0 } },
+              import_react4.default.createElement(
+                "div",
+                {
+                  style: {
+                    display: "flex",
+                    flexWrap: "wrap",
+                    alignItems: "center",
+                    gap: 6,
+                    fontSize: 12,
+                    fontWeight: 600
+                  }
+                },
+                recBadge(it.recommendation, t),
+                import_react4.default.createElement(
+                  "span",
+                  {
+                    className: "ac-pill",
+                    style: { background: "var(--ac-info-bg)", color: "var(--ac-info-text)" }
+                  },
+                  agentLabel(it.agent)
+                ),
+                isHighlighted && !settlingFading && import_react4.default.createElement(
+                  "span",
+                  {
+                    className: "ac-pill",
+                    style: {
+                      background: "var(--ac-accent-soft)",
+                      color: "var(--ac-accent-strong)",
+                      fontSize: 10,
+                      padding: "1px 7px"
+                    }
+                  },
+                  t.streamUpdatedBadge
+                ),
+                import_react4.default.createElement("span", null, it.description)
+              ),
+              import_react4.default.createElement(
+                "div",
+                { style: { fontSize: 11, color: "var(--ac-text-secondary)", marginTop: 4 } },
+                it.recommendationReason
+              ),
+              import_react4.default.createElement(
+                "div",
+                {
+                  className: "ac-num",
+                  style: {
+                    fontSize: 11,
+                    color: "var(--ac-text-muted)",
+                    marginTop: 3,
+                    wordBreak: "break-all"
+                  }
+                },
+                it.path
+              )
+            ),
             import_react4.default.createElement(
               "div",
               {
                 style: {
                   display: "flex",
-                  flexWrap: "wrap",
-                  alignItems: "center",
+                  flexDirection: "column",
+                  alignItems: "flex-end",
                   gap: 6,
-                  fontSize: 12,
-                  fontWeight: 600
+                  flexShrink: 0
                 }
               },
-              recBadge(it.recommendation, t),
               import_react4.default.createElement(
-                "span",
+                "div",
                 {
-                  className: "ac-pill",
-                  style: { background: "var(--ac-info-bg)", color: "var(--ac-info-text)" }
+                  className: "ac-num",
+                  style: { fontSize: 12, fontWeight: 600, whiteSpace: "nowrap" }
                 },
-                agentLabel(it.agent)
+                formatBytes(it.sizeBytes)
               ),
-              import_react4.default.createElement("span", null, it.description)
-            ),
-            import_react4.default.createElement(
-              "div",
-              { style: { fontSize: 11, color: "var(--ac-text-secondary)", marginTop: 4 } },
-              it.recommendationReason
-            ),
-            import_react4.default.createElement(
-              "div",
-              {
-                className: "ac-num",
-                style: {
-                  fontSize: 11,
-                  color: "var(--ac-text-muted)",
-                  marginTop: 3,
-                  wordBreak: "break-all"
-                }
-              },
-              it.path
+              import_react4.default.createElement(
+                "button",
+                {
+                  type: "button",
+                  className: "ac-btn ac-btn-ghost",
+                  style: { minHeight: 26, padding: "3px 8px", fontSize: 11 },
+                  disabled: busy || ignoredSet.has(normPath(it.path)),
+                  onClick: (e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    void runAction(t.labelIgnorePath, "/agent-cleaner/api/config", {
+                      action: "ignore_path",
+                      pattern: it.path
+                    });
+                  }
+                },
+                import_react4.default.createElement(SvgIcon, { size: 12, paths: ICONS.shield }),
+                ignoredSet.has(normPath(it.path)) ? t.ignoredBadge : t.ignorePath
+              )
             )
-          ),
-          import_react4.default.createElement(
-            "div",
-            {
-              style: {
-                display: "flex",
-                flexDirection: "column",
-                alignItems: "flex-end",
-                gap: 6,
-                flexShrink: 0
-              }
-            },
-            import_react4.default.createElement(
-              "div",
-              {
-                className: "ac-num",
-                style: { fontSize: 12, fontWeight: 600, whiteSpace: "nowrap" }
-              },
-              formatBytes(it.sizeBytes)
-            ),
-            import_react4.default.createElement(
-              "button",
-              {
-                type: "button",
-                className: "ac-btn ac-btn-ghost",
-                style: { minHeight: 26, padding: "3px 8px", fontSize: 11 },
-                disabled: busy || ignoredSet.has(normPath(it.path)),
-                onClick: (e) => {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  void runAction(t.labelIgnorePath, "/agent-cleaner/api/config", {
-                    action: "ignore_path",
-                    pattern: it.path
-                  });
-                }
-              },
-              import_react4.default.createElement(SvgIcon, { size: 12, paths: ICONS.shield }),
-              ignoredSet.has(normPath(it.path)) ? t.ignoredBadge : t.ignorePath
-            )
-          )
-        );
-      }),
-      !loading && visibleItems.length === 0 && import_react4.default.createElement(
-        "div",
-        { className: "ac-card", style: { textAlign: "center", fontSize: 12, color: "var(--ac-text-muted)" } },
-        t.noItems
-      )
+          );
+        }),
+        !loading && visibleItems.length === 0 && import_react4.default.createElement(
+          "div",
+          {
+            key: "empty",
+            style: {
+              padding: "32px 16px",
+              textAlign: "center",
+              fontSize: 12,
+              color: "var(--ac-text-muted)"
+            }
+          },
+          t.noItems
+        )
+      ]
     )
   );
 }
@@ -2482,13 +2931,36 @@ function TrashTab({
 }
 
 // src/client/CleanerPanel.ts
+var STREAM_MERGE_WINDOW_MS = 140;
+var STREAMING_SORT_LIMIT = 500;
+var SETTLE_HOLD_MS = 450;
+var SETTLE_FADE_MS = 280;
+var EMPTY_STREAM_STATE = {
+  agents: [],
+  activeAgents: [],
+  completed: 0,
+  total: 0,
+  accumulatedDiskBytes: 0,
+  accumulatedReclaimableBytes: 0,
+  accumulatedRecommendedBytes: 0,
+  latestBatchIds: /* @__PURE__ */ new Set()
+};
+function prefersReducedMotion() {
+  try {
+    return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  } catch {
+    return false;
+  }
+}
 var cachedPanelState = null;
 function CleanerPanel() {
   const [lang, setLang] = (0, import_react7.useState)(readStoredLang);
   const [data, setData] = (0, import_react7.useState)(cachedPanelState?.data ?? null);
   const [config, setConfig] = (0, import_react7.useState)(cachedPanelState?.config ?? null);
   const [backups, setBackups] = (0, import_react7.useState)(cachedPanelState?.backups ?? []);
-  const [scanProgress, setScanProgress] = (0, import_react7.useState)(null);
+  const [streamState, setStreamState] = (0, import_react7.useState)(EMPTY_STREAM_STATE);
+  const [settlingIds, setSettlingIds] = (0, import_react7.useState)(/* @__PURE__ */ new Set());
+  const [settlingFading, setSettlingFading] = (0, import_react7.useState)(false);
   const [scannedAt, setScannedAt] = (0, import_react7.useState)(cachedPanelState?.scannedAt ?? null);
   const [, setTimeTick] = (0, import_react7.useState)(0);
   const [loading, setLoading] = (0, import_react7.useState)(!cachedPanelState);
@@ -2505,6 +2977,195 @@ function CleanerPanel() {
   const [expandedBatchIds, setExpandedBatchIds] = (0, import_react7.useState)(/* @__PURE__ */ new Set());
   const [notice, setNotice] = (0, import_react7.useState)(null);
   const t = DICT[lang];
+  const streamBufRef = (0, import_react7.useRef)({
+    scanId: -1,
+    highestSeq: 0,
+    agentsMap: /* @__PURE__ */ new Map(),
+    activeAgents: [],
+    completed: 0,
+    total: 0,
+    accumulatedDiskBytes: 0,
+    accumulatedReclaimableBytes: 0,
+    accumulatedRecommendedBytes: 0,
+    pendingBatchIds: /* @__PURE__ */ new Set(),
+    lastFlushedBatchIds: /* @__PURE__ */ new Set(),
+    hasEmittedFirstBatch: false,
+    hadStreamedData: false,
+    flushTimer: null,
+    settleHoldTimer: null,
+    settleFadeTimer: null
+  });
+  const clearSettleTimers = (0, import_react7.useCallback)(() => {
+    const buf = streamBufRef.current;
+    if (buf.settleHoldTimer !== null) {
+      window.clearTimeout(buf.settleHoldTimer);
+      buf.settleHoldTimer = null;
+    }
+    if (buf.settleFadeTimer !== null) {
+      window.clearTimeout(buf.settleFadeTimer);
+      buf.settleFadeTimer = null;
+    }
+  }, []);
+  const resetStreamBuffer = (0, import_react7.useCallback)(() => {
+    const buf = streamBufRef.current;
+    if (buf.flushTimer !== null) {
+      window.clearTimeout(buf.flushTimer);
+      buf.flushTimer = null;
+    }
+    clearSettleTimers();
+    buf.agentsMap.clear();
+    buf.activeAgents = [];
+    buf.completed = 0;
+    buf.total = 0;
+    buf.accumulatedDiskBytes = 0;
+    buf.accumulatedReclaimableBytes = 0;
+    buf.accumulatedRecommendedBytes = 0;
+    buf.pendingBatchIds.clear();
+    buf.lastFlushedBatchIds.clear();
+    buf.hasEmittedFirstBatch = false;
+    buf.hadStreamedData = false;
+    setStreamState(EMPTY_STREAM_STATE);
+    setSettlingIds(/* @__PURE__ */ new Set());
+    setSettlingFading(false);
+  }, [clearSettleTimers]);
+  const flushStreamBuffer = (0, import_react7.useCallback)(() => {
+    const buf = streamBufRef.current;
+    if (buf.flushTimer !== null) {
+      window.clearTimeout(buf.flushTimer);
+      buf.flushTimer = null;
+    }
+    const batchIds = new Set(buf.pendingBatchIds);
+    buf.pendingBatchIds.clear();
+    if (batchIds.size > 0) {
+      buf.lastFlushedBatchIds = batchIds;
+    }
+    const agentsList = [...buf.agentsMap.values()];
+    if (agentsList.length > 0 || buf.activeAgents.some((a) => (a.partialBytes ?? 0) > 0)) {
+      buf.hadStreamedData = true;
+    }
+    setStreamState({
+      agents: agentsList,
+      activeAgents: [...buf.activeAgents],
+      completed: buf.completed,
+      total: buf.total,
+      accumulatedDiskBytes: buf.accumulatedDiskBytes,
+      accumulatedReclaimableBytes: buf.accumulatedReclaimableBytes,
+      accumulatedRecommendedBytes: buf.accumulatedRecommendedBytes,
+      latestBatchIds: batchIds.size > 0 ? batchIds : new Set(buf.lastFlushedBatchIds)
+    });
+  }, []);
+  const triggerFinalSettleHighlight = (0, import_react7.useCallback)(
+    (finalBatchIds) => {
+      clearSettleTimers();
+      if (finalBatchIds.size === 0 || prefersReducedMotion()) {
+        setSettlingIds(/* @__PURE__ */ new Set());
+        setSettlingFading(false);
+        return;
+      }
+      setSettlingIds(new Set(finalBatchIds));
+      setSettlingFading(false);
+      const buf = streamBufRef.current;
+      buf.settleHoldTimer = window.setTimeout(() => {
+        buf.settleHoldTimer = null;
+        setSettlingFading(true);
+        buf.settleFadeTimer = window.setTimeout(() => {
+          buf.settleFadeTimer = null;
+          setSettlingIds(/* @__PURE__ */ new Set());
+          setSettlingFading(false);
+        }, SETTLE_FADE_MS);
+      }, SETTLE_HOLD_MS);
+    },
+    [clearSettleTimers]
+  );
+  const ingestStreamChunk = (0, import_react7.useCallback)(
+    (prog) => {
+      const buf = streamBufRef.current;
+      if (!prog || typeof prog.completed !== "number") return;
+      const evScanId = typeof prog.scanId === "number" ? prog.scanId : 0;
+      const evSeq = typeof prog.sequence === "number" ? prog.sequence : buf.highestSeq + 1;
+      if (prog.phase === "started") {
+        if (evScanId < buf.scanId) return;
+        if (buf.flushTimer !== null) {
+          window.clearTimeout(buf.flushTimer);
+          buf.flushTimer = null;
+        }
+        buf.scanId = evScanId;
+        buf.highestSeq = evSeq;
+        buf.agentsMap.clear();
+        buf.activeAgents = Array.isArray(prog.activeAgents) ? [...prog.activeAgents] : [];
+        buf.completed = prog.completed;
+        buf.total = prog.total;
+        buf.accumulatedDiskBytes = 0;
+        buf.accumulatedReclaimableBytes = 0;
+        buf.accumulatedRecommendedBytes = 0;
+        buf.pendingBatchIds.clear();
+        buf.lastFlushedBatchIds.clear();
+        buf.hasEmittedFirstBatch = false;
+        buf.hadStreamedData = false;
+        return;
+      }
+      if (evScanId < buf.scanId) return;
+      if (evScanId === buf.scanId && typeof prog.sequence === "number" && evSeq <= buf.highestSeq) {
+        return;
+      }
+      if (evScanId > buf.scanId) {
+        buf.scanId = evScanId;
+        buf.agentsMap.clear();
+        buf.pendingBatchIds.clear();
+        buf.lastFlushedBatchIds.clear();
+        buf.hasEmittedFirstBatch = false;
+        buf.hadStreamedData = false;
+      }
+      buf.highestSeq = evSeq;
+      if (Array.isArray(prog.completedAgents)) {
+        for (const res of prog.completedAgents) {
+          buf.agentsMap.set(res.agent, res);
+          for (const it of res.items ?? []) {
+            buf.pendingBatchIds.add(it.id);
+          }
+        }
+      }
+      if (Array.isArray(prog.activeAgents)) {
+        buf.activeAgents = [...prog.activeAgents];
+      }
+      buf.completed = prog.completed;
+      buf.total = prog.total;
+      if (typeof prog.accumulatedDiskBytes === "number") {
+        buf.accumulatedDiskBytes = Math.max(buf.accumulatedDiskBytes, prog.accumulatedDiskBytes);
+      }
+      if (typeof prog.accumulatedReclaimableBytes === "number") {
+        buf.accumulatedReclaimableBytes = prog.accumulatedReclaimableBytes;
+      }
+      if (typeof prog.accumulatedRecommendedBytes === "number") {
+        buf.accumulatedRecommendedBytes = prog.accumulatedRecommendedBytes;
+      }
+      if (prog.phase === "finished") {
+        if (buf.flushTimer !== null) {
+          window.clearTimeout(buf.flushTimer);
+          buf.flushTimer = null;
+        }
+        if (buf.hadStreamedData) {
+          const trailing = buf.pendingBatchIds.size > 0 ? new Set(buf.pendingBatchIds) : new Set(buf.lastFlushedBatchIds);
+          buf.pendingBatchIds.clear();
+          buf.lastFlushedBatchIds = trailing;
+        } else {
+          buf.pendingBatchIds.clear();
+          buf.lastFlushedBatchIds.clear();
+        }
+        return;
+      }
+      const hasData = Array.isArray(prog.completedAgents) && prog.completedAgents.length > 0 || buf.activeAgents.some((a) => (a.partialBytes ?? 0) > 0);
+      if (!buf.hasEmittedFirstBatch && hasData) {
+        buf.hasEmittedFirstBatch = true;
+        flushStreamBuffer();
+        return;
+      }
+      if (buf.flushTimer === null && hasData) {
+        buf.flushTimer = window.setTimeout(flushStreamBuffer, STREAM_MERGE_WINDOW_MS);
+      }
+    },
+    [flushStreamBuffer]
+  );
   (0, import_react7.useEffect)(() => {
     if (data && scannedAt !== null) {
       cachedPanelState = { data, scannedAt, exemptHours, selectedIds, config, backups };
@@ -2526,6 +3187,7 @@ function CleanerPanel() {
   }, []);
   const load = (0, import_react7.useCallback)(
     async (hours = exemptHours, curLang = lang, preserveSelection = false, force = false) => {
+      resetStreamBuffer();
       setLoading(true);
       try {
         const [ov, cfgRes, bakRes] = await Promise.allSettled([
@@ -2543,6 +3205,9 @@ function CleanerPanel() {
         const nextBaks = bakRes.status === "fulfilled" && Array.isArray(bakRes.value) ? bakRes.value : backups;
         if (cfgRes.status === "fulfilled") setConfig(nextCfg);
         if (bakRes.status === "fulfilled") setBackups(nextBaks);
+        const buf = streamBufRef.current;
+        const hadStreamed = buf.hadStreamedData;
+        const finalSettleBatch = hadStreamed ? new Set(buf.lastFlushedBatchIds) : /* @__PURE__ */ new Set();
         const now = typeof ovVal.scannedAt === "number" ? ovVal.scannedAt : Date.now();
         let nextSel = selectedIds;
         if (!preserveSelection) {
@@ -2564,17 +3229,24 @@ function CleanerPanel() {
           config: nextCfg,
           backups: nextBaks
         };
+        if (hadStreamed && finalSettleBatch.size > 0) {
+          triggerFinalSettleHighlight(finalSettleBatch);
+        }
       } catch (err) {
         setNotice({ kind: "error", text: err instanceof Error ? err.message : String(err) });
       } finally {
         setLoading(false);
+        if (streamBufRef.current.flushTimer !== null) {
+          window.clearTimeout(streamBufRef.current.flushTimer);
+          streamBufRef.current.flushTimer = null;
+        }
+        setStreamState(EMPTY_STREAM_STATE);
       }
     },
-    [exemptHours, lang, selectedIds, config, backups]
+    [exemptHours, lang, selectedIds, config, backups, resetStreamBuffer, triggerFinalSettleHighlight]
   );
   (0, import_react7.useEffect)(() => {
     if (!loading) {
-      setScanProgress(null);
       return;
     }
     let closed = false;
@@ -2586,8 +3258,8 @@ function CleanerPanel() {
         if (closed) return;
         try {
           const prog = await apiJson("/agent-cleaner/api/progress");
-          if (!closed && prog && typeof prog.completed === "number") {
-            setScanProgress(prog);
+          if (!closed && prog) {
+            ingestStreamChunk(prog);
           }
         } catch {
         }
@@ -2602,9 +3274,7 @@ function CleanerPanel() {
           if (closed) return;
           try {
             const parsed = JSON.parse(evt.data);
-            if (parsed && typeof parsed.completed === "number") {
-              setScanProgress(parsed);
-            }
+            ingestStreamChunk(parsed);
           } catch {
           }
         };
@@ -2626,7 +3296,7 @@ function CleanerPanel() {
       if (es) es.close();
       if (pollTimer !== null) window.clearInterval(pollTimer);
     };
-  }, [loading]);
+  }, [loading, ingestStreamChunk]);
   (0, import_react7.useEffect)(() => {
     if (!cachedPanelState) {
       void load(exemptHours, lang, false, false);
@@ -2639,15 +3309,38 @@ function CleanerPanel() {
     writeStoredLang(next);
     setLang(next);
   };
-  const agents = data?.agents ?? [];
+  const hasStreamedData = loading && (streamState.agents.length > 0 || streamState.activeAgents.some((a) => (a.partialBytes ?? 0) > 0));
+  const isStreaming = loading && hasStreamedData;
+  const showSkeleton = loading && !hasStreamedData && !data;
+  const agents = (0, import_react7.useMemo)(
+    () => isStreaming ? streamState.agents : data?.agents ?? [],
+    [isStreaming, streamState.agents, data]
+  );
   const allItems = (0, import_react7.useMemo)(() => agents.flatMap((a) => a.items), [agents]);
+  const highlightedItemIds = (0, import_react7.useMemo)(
+    () => isStreaming ? streamState.latestBatchIds : settlingIds,
+    [isStreaming, streamState.latestBatchIds, settlingIds]
+  );
   const visibleItems = (0, import_react7.useMemo)(() => {
     const q = searchQuery.trim().toLowerCase();
-    const rank = (r) => r === "recommended" ? 0 : r === "optional" ? 1 : 2;
-    return allItems.filter((it) => agentFilter === "all" ? true : it.agent === agentFilter).filter((it) => recFilter === "all" ? true : it.recommendation === recFilter).filter(
+    const filtered = allItems.filter((it) => agentFilter === "all" ? true : it.agent === agentFilter).filter((it) => recFilter === "all" ? true : it.recommendation === recFilter).filter(
       (it) => q ? it.path.toLowerCase().includes(q) || it.description.toLowerCase().includes(q) || it.agent.toLowerCase().includes(q) || it.recommendationReason.toLowerCase().includes(q) : true
-    ).sort((a, b) => rank(a.recommendation) - rank(b.recommendation) || b.sizeBytes - a.sizeBytes);
-  }, [allItems, agentFilter, recFilter, searchQuery]);
+    );
+    if (isStreaming && filtered.length > STREAMING_SORT_LIMIT) {
+      const recent = [];
+      const rest = [];
+      for (const it of filtered) {
+        if (streamState.latestBatchIds.has(it.id)) recent.push(it);
+        else rest.push(it);
+      }
+      recent.sort((a, b) => b.sizeBytes - a.sizeBytes);
+      return [...recent, ...rest];
+    }
+    const rank = (r) => r === "recommended" ? 0 : r === "optional" ? 1 : 2;
+    return [...filtered].sort(
+      (a, b) => rank(a.recommendation) - rank(b.recommendation) || b.sizeBytes - a.sizeBytes
+    );
+  }, [allItems, agentFilter, recFilter, searchQuery, isStreaming, streamState.latestBatchIds]);
   const selectedItems = (0, import_react7.useMemo)(
     () => allItems.filter((it) => selectedIds.has(it.id)),
     [allItems, selectedIds]
@@ -2869,17 +3562,30 @@ function CleanerPanel() {
       setBusy(false);
     }
   };
-  const totalDisk = agents.reduce((s, a) => s + (a.diskUsageBytes || 0), 0);
+  const totalDisk = isStreaming ? streamState.accumulatedDiskBytes : agents.reduce((s, a) => s + (a.diskUsageBytes || 0), 0);
   const safeTotalDisk = Math.max(1, totalDisk);
-  const diskBreakdownAgents = (0, import_react7.useMemo)(
-    () => agents.filter((a) => (a.diskUsageBytes || 0) > 0).sort(
+  const diskBreakdownAgents = (0, import_react7.useMemo)(() => {
+    const list = [...agents];
+    if (isStreaming) {
+      const seen = new Set(list.map((a) => a.agent));
+      for (const act of streamState.activeAgents) {
+        if (!seen.has(act.agent) && act.partialBytes > 0) {
+          list.push({
+            agent: act.agent,
+            items: [],
+            totalBytes: 0,
+            diskUsageBytes: act.partialBytes
+          });
+        }
+      }
+    }
+    return list.filter((a) => (a.diskUsageBytes || 0) > 0).sort(
       (a, b) => (b.diskUsageBytes || 0) - (a.diskUsageBytes || 0) || (b.totalBytes || 0) - (a.totalBytes || 0) || a.agent.localeCompare(b.agent)
-    ),
-    [agents]
-  );
-  const totalReclaim = agents.reduce((s, a) => s + (a.totalBytes || 0), 0);
+    );
+  }, [agents, isStreaming, streamState.activeAgents]);
+  const totalReclaim = isStreaming ? streamState.accumulatedReclaimableBytes : agents.reduce((s, a) => s + (a.totalBytes || 0), 0);
   const recItems = allItems.filter((i) => i.recommendation === "recommended");
-  const recBytes = recItems.reduce((s, i) => s + i.sizeBytes, 0);
+  const recBytes = isStreaming ? streamState.accumulatedRecommendedBytes : recItems.reduce((s, i) => s + i.sizeBytes, 0);
   const optCount = allItems.filter((i) => i.recommendation === "optional").length;
   const exemptCount = allItems.filter((i) => i.recommendation === "exempt").length;
   const audit = data?.mcpAudit?.audit;
@@ -3000,64 +3706,6 @@ function CleanerPanel() {
     import_react7.default.createElement(
       "div",
       { className: "ac-body-wrap" },
-      loading && import_react7.default.createElement(
-        "div",
-        { className: "ac-loading-overlay", role: "status", "aria-live": "polite" },
-        import_react7.default.createElement(
-          "div",
-          { className: "ac-loading-card" },
-          import_react7.default.createElement(
-            "div",
-            { className: "ac-radar" },
-            import_react7.default.createElement("div", { className: "ac-radar-outer ac-spin" }),
-            import_react7.default.createElement("div", { className: "ac-radar-inner ac-spin-reverse" }),
-            import_react7.default.createElement(
-              "div",
-              { className: "ac-radar-core" },
-              import_react7.default.createElement(SvgIcon, { size: 18, paths: ICONS.broom })
-            )
-          ),
-          import_react7.default.createElement(
-            "div",
-            {
-              style: {
-                marginTop: 14,
-                fontSize: 14,
-                fontWeight: 600,
-                color: "var(--ac-text-primary)"
-              }
-            },
-            data ? t.rescanningTitle : t.scanningTitle
-          ),
-          import_react7.default.createElement(
-            "div",
-            {
-              style: {
-                marginTop: 6,
-                fontSize: 12,
-                lineHeight: 1.5,
-                color: "var(--ac-text-secondary)"
-              }
-            },
-            scanProgress && scanProgress.total > 0 ? t.progressStatus(
-              agentLabel(scanProgress.agent || "..."),
-              scanProgress.completed,
-              scanProgress.total,
-              formatBytes(scanProgress.currentBytes || 0)
-            ) : t.scanningSubtitle
-          ),
-          import_react7.default.createElement(
-            "div",
-            { className: "ac-progress-track" },
-            import_react7.default.createElement("div", {
-              className: "ac-progress-fill",
-              style: {
-                width: scanProgress && scanProgress.total > 0 ? `${Math.min(100, Math.round(scanProgress.completed / scanProgress.total * 100))}%` : "12%"
-              }
-            })
-          )
-        )
-      ),
       import_react7.default.createElement(
         "div",
         { className: "ac-scroll-body" },
@@ -3135,7 +3783,7 @@ function CleanerPanel() {
             import_react7.default.createElement(
               "div",
               { className: "ac-num ac-display", style: { fontSize: 24, fontWeight: 600, marginTop: 6 } },
-              data ? formatBytes(totalDisk) : "--"
+              isStreaming || data ? `${formatBytes(totalDisk)}${isStreaming ? "+" : ""}` : "--"
             )
           ),
           import_react7.default.createElement(
@@ -3152,7 +3800,7 @@ function CleanerPanel() {
                 className: "ac-num ac-display",
                 style: { fontSize: 24, fontWeight: 600, marginTop: 6, color: "var(--ac-success-text)" }
               },
-              data ? formatBytes(recBytes) : "--"
+              isStreaming || data ? `${formatBytes(recBytes)}${isStreaming ? "+" : ""}` : "--"
             )
           ),
           import_react7.default.createElement(
@@ -3165,7 +3813,7 @@ function CleanerPanel() {
                 className: "ac-num ac-display",
                 style: { fontSize: 24, fontWeight: 600, marginTop: 6, color: "var(--ac-accent)" }
               },
-              data ? formatBytes(totalReclaim) : "--"
+              isStreaming || data ? `${formatBytes(totalReclaim)}${isStreaming ? "+" : ""}` : "--"
             )
           )
         ),
@@ -3190,6 +3838,13 @@ function CleanerPanel() {
           t,
           lang,
           loading,
+          isStreaming,
+          showSkeleton,
+          streamCompleted: streamState.completed,
+          streamTotal: streamState.total,
+          activeAgents: streamState.activeAgents,
+          highlightedItemIds,
+          settlingFading,
           busy,
           exemptHours,
           agents,

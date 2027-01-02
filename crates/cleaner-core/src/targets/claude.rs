@@ -136,6 +136,37 @@ fn has_non_empty_memory_dir(session_dir: &Path, cache: &mut DirSizeCache) -> boo
     mem_dir.is_dir() && cache.entry_size(&mem_dir) > 0
 }
 
+fn discover_claude_cage_variant_dirs(home_dir: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut cage_roots = Vec::new();
+    let mut cage_download_dirs = Vec::new();
+    let Ok(entries) = fs::read_dir(home_dir) else {
+        return (cage_roots, cage_download_dirs);
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() || ft.is_symlink() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.starts_with(".claude-cage-")
+            || name == ".claude-cage-downloads"
+            || name == ".claude-cage-workspace"
+        {
+            continue;
+        }
+        if name.ends_with("-downloads") {
+            cage_download_dirs.push(entry.path());
+        } else {
+            cage_roots.push(entry.path());
+        }
+    }
+    cage_roots.sort();
+    cage_download_dirs.sort();
+    (cage_roots, cage_download_dirs)
+}
+
 impl AgentTarget for ClaudeTarget {
     fn id(&self) -> &'static str {
         "claude"
@@ -189,13 +220,24 @@ impl AgentTarget for ClaudeTarget {
                 dirs.push(d);
             }
         }
+        let (cage_variants, cage_downloads) = discover_claude_cage_variant_dirs(&ctx.home_dir);
+        for d in cage_variants.into_iter().chain(cage_downloads) {
+            if !dirs.contains(&d) {
+                dirs.push(d);
+            }
+        }
         dirs
     }
 
-    fn scan(&self, ctx: &CleanerContext, exempt_hours: u64, lang: Language) -> ScanResult {
+    fn scan_with_cache(
+        &self,
+        ctx: &CleanerContext,
+        exempt_hours: u64,
+        lang: Language,
+        cache: &mut DirSizeCache,
+    ) -> ScanResult {
         let now_ms = ctx.now();
         let usage_dirs = self.claimed_dirs(ctx);
-        let mut cache = DirSizeCache::new();
         cache.index_roots(&usage_dirs);
 
         let claude_dir = ctx.home_dir.join(".claude");
@@ -258,7 +300,7 @@ impl AgentTarget for ClaudeTarget {
                         is_orphan_session = true;
                         let dir_size = cache.entry_size(&session_dir);
                         let dir_mtime = cache.effective_mtime_ms(&session_dir, now_ms);
-                        let has_memory = has_non_empty_memory_dir(&session_dir, &mut cache);
+                        let has_memory = has_non_empty_memory_dir(&session_dir, cache);
                         let desc = match (lang, has_memory) {
                             (Language::Zh, true) => {
                                 format!(
@@ -363,11 +405,25 @@ impl AgentTarget for ClaudeTarget {
                 "Claude paste cache",
                 false,
             ),
+            (
+                "cache",
+                ScanCategory::Cache,
+                "Claude CLI 模型与更新日志缓存",
+                "Claude CLI changelog & model-catalog cache",
+                false,
+            ),
+            (
+                "backups",
+                ScanCategory::Backup,
+                "Claude CLI 历史配置备份",
+                "Claude CLI configuration backups",
+                true,
+            ),
         ] {
             if subitems {
                 push_subitems_or_dir(
                     &mut items,
-                    &mut cache,
+                    cache,
                     "claude",
                     &claude_dir.join(subdir),
                     category,
@@ -381,7 +437,7 @@ impl AgentTarget for ClaudeTarget {
             } else {
                 push_dir_item_cached(
                     &mut items,
-                    &mut cache,
+                    cache,
                     "claude",
                     &claude_dir.join(subdir),
                     category,
@@ -412,7 +468,7 @@ impl AgentTarget for ClaudeTarget {
             for variant_dir in platform_support_dirs(ctx, variant) {
                 push_desktop_cache_dirs_cached(
                     &mut items,
-                    &mut cache,
+                    cache,
                     "claude",
                     &variant_dir,
                     variant,
@@ -425,7 +481,7 @@ impl AgentTarget for ClaudeTarget {
                     &variant_dir,
                     variant,
                     &mut items,
-                    &mut cache,
+                    cache,
                     exempt_hours,
                     now_ms,
                     lang,
@@ -440,7 +496,7 @@ impl AgentTarget for ClaudeTarget {
             if !extra_support_dirs.contains(&win_dir) {
                 push_desktop_cache_dirs_cached(
                     &mut items,
-                    &mut cache,
+                    cache,
                     "claude",
                     &win_dir,
                     "Claude",
@@ -473,7 +529,7 @@ impl AgentTarget for ClaudeTarget {
                 };
                 push_dir_item_cached(
                     &mut items,
-                    &mut cache,
+                    cache,
                     "claude",
                     &entry.path(),
                     ScanCategory::Snapshot,
@@ -598,7 +654,7 @@ impl AgentTarget for ClaudeTarget {
         ] {
             push_dir_item_cached(
                 &mut items,
-                &mut cache,
+                cache,
                 "claude",
                 &dir,
                 category,
@@ -611,11 +667,78 @@ impl AgentTarget for ClaudeTarget {
             );
         }
 
+        // Also scan `.claude-cage-*` profile variants (e.g. `.claude-cage-us-isp`) under `claude`
+        let (cage_variants, cage_variant_downloads) =
+            discover_claude_cage_variant_dirs(&ctx.home_dir);
+        for variant_root in cage_variants {
+            let label = variant_root
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "claude-cage".to_string());
+            for (sub, cat, zh_kind, en_kind, status) in [
+                (
+                    "logs",
+                    ScanCategory::Log,
+                    "运行日志",
+                    "logs",
+                    ItemStatus::Active,
+                ),
+                (
+                    "state/cache",
+                    ScanCategory::Cache,
+                    "状态缓存",
+                    "state cache",
+                    ItemStatus::Cold,
+                ),
+            ] {
+                let desc = match lang {
+                    Language::Zh => format!("Claude Cage ({label}) {zh_kind}"),
+                    Language::En => format!("Claude Cage ({label}) {en_kind}"),
+                };
+                push_dir_item_cached(
+                    &mut items,
+                    cache,
+                    "claude",
+                    &variant_root.join(sub),
+                    cat,
+                    &desc,
+                    status,
+                    true,
+                    exempt_hours,
+                    now_ms,
+                    lang,
+                );
+            }
+        }
+        for dl_dir in cage_variant_downloads {
+            let label = dl_dir
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "claude-cage-downloads".to_string());
+            let desc = match lang {
+                Language::Zh => format!("Claude Cage 沙盒下载缓存 ({label})"),
+                Language::En => format!("Claude Cage sandbox downloads cache ({label})"),
+            };
+            push_dir_item_cached(
+                &mut items,
+                cache,
+                "claude",
+                &dl_dir,
+                ScanCategory::Cache,
+                &desc,
+                ItemStatus::Cold,
+                true,
+                exempt_hours,
+                now_ms,
+                lang,
+            );
+        }
+
         for cache_dir in platform_cache_dirs(ctx, "claude-cli-nodejs") {
             if cache_dir != ctx.home_dir.join("Library/Caches/claude-cli-nodejs") {
                 push_dir_item_cached(
                     &mut items,
-                    &mut cache,
+                    cache,
                     "claude",
                     &cache_dir,
                     ScanCategory::Cache,
@@ -635,7 +758,7 @@ impl AgentTarget for ClaudeTarget {
             if log_dir != logs_claude {
                 push_dir_item_cached(
                     &mut items,
-                    &mut cache,
+                    cache,
                     "claude",
                     &log_dir,
                     ScanCategory::Log,

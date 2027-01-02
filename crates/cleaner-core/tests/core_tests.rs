@@ -2008,3 +2008,248 @@ fn test_accidental_deletion_guards_across_targets() {
     assert!(continue_dev.exists());
     assert!(dsh_unmatched.exists());
 }
+
+#[test]
+fn test_probe_audit_guards_false_positives_and_recovers_missed_caches() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+
+    // 1. False positives that MUST be excluded ("防止多了"):
+    //    - Agent Cleaner's own cache directory
+    fs::create_dir_all(home.join("Library/Caches/dev.agentcleaner.desktop")).unwrap();
+    fs::write(
+        home.join("Library/Caches/dev.agentcleaner.desktop/Cache.db"),
+        "self cache",
+    )
+    .unwrap();
+    //    - Unrelated macOS app cache that happens to contain a generic `sessions/` folder
+    fs::create_dir_all(home.join("Library/Caches/MacEven/sessions")).unwrap();
+    fs::write(
+        home.join("Library/Caches/MacEven/sessions/s1.json"),
+        "unrelated app",
+    )
+    .unwrap();
+    //    - Chromium Partition auth/storage data (MUST NEVER be flagged alongside Partition Cache)
+    let ag_part = home.join("Library/Application Support/Antigravity/Partitions/hub-browser-1");
+    fs::create_dir_all(ag_part.join("Cache")).unwrap();
+    fs::write(ag_part.join("Cache/data_0"), vec![1u8; 4096]).unwrap();
+    fs::create_dir_all(ag_part.join("Local Storage")).unwrap();
+    fs::write(ag_part.join("Local Storage/auth.ldb"), "secret-login").unwrap();
+    fs::create_dir_all(ag_part.join("IndexedDB")).unwrap();
+    fs::write(ag_part.join("IndexedDB/db"), "user-data").unwrap();
+
+    // 2. Previously missed caches & fragmented sub-apps ("防止少了"):
+    //    - Claude Cache.noindex, Shared Dictionary, ~/.claude/cache, and .claude-cage-us-isp
+    let claude_sup = home.join("Library/Application Support/Claude");
+    fs::create_dir_all(claude_sup.join("Cache.noindex/Cache_Data")).unwrap();
+    fs::write(
+        claude_sup.join("Cache.noindex/Cache_Data/f0"),
+        vec![2u8; 2048],
+    )
+    .unwrap();
+    fs::create_dir_all(claude_sup.join("Shared Dictionary/cache")).unwrap();
+    fs::write(
+        claude_sup.join("Shared Dictionary/cache/d0"),
+        vec![3u8; 1024],
+    )
+    .unwrap();
+    fs::create_dir_all(home.join(".claude/cache")).unwrap();
+    fs::write(home.join(".claude/cache/changelog.md"), "changelog").unwrap();
+    fs::create_dir_all(home.join(".claude-cage-us-isp/logs")).unwrap();
+    fs::write(home.join(".claude-cage-us-isp/logs/cage.log"), "cage log").unwrap();
+
+    //    - Codex turn-diff-snapshots (Optional Snapshot), component_crx_cache, com.openai.sky.app
+    fs::create_dir_all(home.join(".codex/turn-diff-snapshots/checkpoints/c1")).unwrap();
+    fs::write(
+        home.join(".codex/turn-diff-snapshots/checkpoints/c1/diff"),
+        "diff",
+    )
+    .unwrap();
+    fs::create_dir_all(home.join("Library/Application Support/Codex/component_crx_cache")).unwrap();
+    fs::write(
+        home.join("Library/Application Support/Codex/component_crx_cache/crx.bin"),
+        "crx",
+    )
+    .unwrap();
+    fs::create_dir_all(home.join("Library/Caches/com.openai.sky.app")).unwrap();
+    fs::write(
+        home.join("Library/Caches/com.openai.sky.app/Cache.db"),
+        "sky cache",
+    )
+    .unwrap();
+
+    //    - Kimi consolidated caches & updaters
+    fs::create_dir_all(home.join("Library/Caches/com.moonshot.kimichat.ShipIt")).unwrap();
+    fs::write(
+        home.join("Library/Caches/com.moonshot.kimichat.ShipIt/update.zip"),
+        "zip",
+    )
+    .unwrap();
+    fs::create_dir_all(home.join("Library/Caches/ai.kimi.cu")).unwrap();
+    fs::write(home.join("Library/Caches/ai.kimi.cu/c.bin"), "cu").unwrap();
+    fs::create_dir_all(home.join(".kimi_openclaw/config-backups")).unwrap();
+    fs::write(home.join(".kimi_openclaw/config-backups/b1.json"), "{}").unwrap();
+
+    //    - WorkBuddy consolidated companion dirs
+    fs::create_dir_all(home.join(".workbuddy-computer-use/logs")).unwrap();
+    fs::write(home.join(".workbuddy-computer-use/logs/cu.log"), "cu log").unwrap();
+    fs::create_dir_all(home.join(".local/share/workbuddy-proxy/logs")).unwrap();
+    fs::write(
+        home.join(".local/share/workbuddy-proxy/logs/proxy.log"),
+        "proxy log",
+    )
+    .unwrap();
+
+    let ctx = old_ctx(home);
+    let results = scan_all(
+        &ctx,
+        &ScanOptions {
+            lang: Some(Language::En),
+            ..Default::default()
+        },
+    );
+
+    // Self-detection and unrelated MacEven must NOT appear
+    assert!(!results.iter().any(|r| r.agent.contains("agentcleaner")));
+    assert!(!results.iter().any(|r| r.agent == "maceven"));
+
+    // Companion dirs must be consolidated under parent targets (not fragmented)
+    assert!(!results.iter().any(|r| r.agent == "claude-cage-us-isp"));
+    assert!(!results.iter().any(|r| r.agent == "ai-kimi-cu"));
+    assert!(!results.iter().any(|r| r.agent == "kimi-openclaw"));
+    assert!(!results.iter().any(|r| r.agent == "workbuddy-computer-use"));
+    assert!(!results.iter().any(|r| r.agent == "workbuddy-proxy"));
+
+    // Gemini partition Cache IS detected, while Local Storage / IndexedDB are NOT
+    let gemini = results.iter().find(|r| r.agent == "gemini").unwrap();
+    assert!(gemini
+        .items
+        .iter()
+        .any(|i| path_ends_with(&i.path, "Partitions/hub-browser-1/Cache")));
+    assert!(!gemini
+        .items
+        .iter()
+        .any(|i| i.path.contains("Local Storage") || i.path.contains("IndexedDB")));
+
+    // Claude recovered Cache.noindex, Shared Dictionary, ~/.claude/cache, and cage variant logs
+    let claude = results.iter().find(|r| r.agent == "claude").unwrap();
+    for suffix in [
+        "Claude/Cache.noindex",
+        "Claude/Shared Dictionary",
+        ".claude/cache",
+        ".claude-cage-us-isp/logs",
+    ] {
+        assert!(
+            claude.items.iter().any(|i| path_ends_with(&i.path, suffix)),
+            "expected claude item ending with {suffix}"
+        );
+    }
+
+    // Codex recovered turn-diff-snapshots (Optional), component_crx_cache, and sky app cache
+    let codex = results.iter().find(|r| r.agent == "codex").unwrap();
+    let tds = codex
+        .items
+        .iter()
+        .find(|i| path_ends_with(&i.path, "turn-diff-snapshots"))
+        .expect("expected turn-diff-snapshots");
+    assert_eq!(tds.category, ScanCategory::Snapshot);
+    assert_eq!(tds.recommendation, CleanRecommendation::Optional);
+    assert!(codex
+        .items
+        .iter()
+        .any(|i| path_ends_with(&i.path, "component_crx_cache")));
+    assert!(codex
+        .items
+        .iter()
+        .any(|i| path_ends_with(&i.path, "com.openai.sky.app")));
+
+    // Kimi & WorkBuddy consolidated entries
+    let kimi = results.iter().find(|r| r.agent == "kimi").unwrap();
+    assert!(kimi
+        .items
+        .iter()
+        .any(|i| path_ends_with(&i.path, "com.moonshot.kimichat.ShipIt")));
+    assert!(kimi
+        .items
+        .iter()
+        .any(|i| path_ends_with(&i.path, "ai.kimi.cu")));
+    assert!(kimi
+        .items
+        .iter()
+        .any(|i| path_ends_with(&i.path, "config-backups")
+            && i.recommendation == CleanRecommendation::Optional));
+
+    let wb = results.iter().find(|r| r.agent == "workbuddy").unwrap();
+    assert!(wb
+        .items
+        .iter()
+        .any(|i| path_ends_with(&i.path, ".workbuddy-computer-use/logs")));
+    assert!(wb
+        .items
+        .iter()
+        .any(|i| path_ends_with(&i.path, "workbuddy-proxy/logs")));
+}
+
+#[test]
+fn test_streaming_scan_monotonic_sequence_and_exact_totals() {
+    use cleaner_core::scanner::scan_all_streaming;
+    use cleaner_core::types::ScanStreamPhase;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+
+    fs::create_dir_all(home.join(".claude/debug")).unwrap();
+    fs::write(home.join(".claude/debug/a.log"), vec![1u8; 4096]).unwrap();
+    fs::create_dir_all(home.join(".codex/cache")).unwrap();
+    fs::write(home.join(".codex/cache/b.bin"), vec![2u8; 8192]).unwrap();
+    fs::create_dir_all(home.join(".local/share/opencode/log")).unwrap();
+    fs::write(
+        home.join(".local/share/opencode/log/c.log"),
+        vec![3u8; 2048],
+    )
+    .unwrap();
+
+    let ctx = old_ctx(home);
+    let mut events = Vec::new();
+    let results = scan_all_streaming(
+        &ctx,
+        &ScanOptions {
+            lang: Some(Language::En),
+            ..Default::default()
+        },
+        42,
+        Arc::new(AtomicBool::new(false)),
+        |_| {},
+        |ev| events.push(ev),
+    );
+
+    assert!(events.len() >= 2);
+    assert_eq!(events.first().unwrap().phase, ScanStreamPhase::Started);
+    assert_eq!(events.last().unwrap().phase, ScanStreamPhase::Finished);
+
+    // Strictly monotonic sequence & scan_id
+    let mut prev_seq = 0u64;
+    let mut prev_disk = 0u64;
+    for ev in &events {
+        assert_eq!(ev.scan_id, 42);
+        assert!(ev.sequence > prev_seq, "sequence must strictly increase");
+        prev_seq = ev.sequence;
+        if ev.phase == ScanStreamPhase::Update {
+            assert!(
+                ev.accumulated_disk_bytes >= prev_disk,
+                "accumulated_disk_bytes must be monotonic during updates"
+            );
+            prev_disk = ev.accumulated_disk_bytes;
+        }
+    }
+
+    // Final event totals must match returned results exactly (zero double-counting)
+    let expected_disk: u64 = results.iter().map(|r| r.disk_usage_bytes).sum();
+    let expected_reclaim: u64 = results.iter().map(|r| r.total_bytes).sum();
+    let last = events.last().unwrap();
+    assert_eq!(last.accumulated_disk_bytes, expected_disk);
+    assert_eq!(last.accumulated_reclaimable_bytes, expected_reclaim);
+    assert!(last.active_agents.is_empty());
+}
